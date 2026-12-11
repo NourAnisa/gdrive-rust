@@ -355,6 +355,7 @@ struct GDriveApp {
     search_time_filter: SearchTimeFilter,
     sort_mode: SortMode,
     type_filter: TypeFilter,
+    view_grid: bool,
     dark_mode: bool,
 
     busy: bool,
@@ -362,6 +363,8 @@ struct GDriveApp {
     progress: Option<Arc<TransferProgress>>,
     status_text: String,
     status_is_error: bool,
+    activity_log: Vec<String>,
+    show_log_modal: bool,
 
     preview: Option<PreviewState>,
     registry: AccountRegistry,
@@ -415,12 +418,15 @@ impl GDriveApp {
             search_time_filter: SearchTimeFilter::Anytime,
             sort_mode: SortMode::Name,
             type_filter: TypeFilter::All,
+            view_grid: false,
             dark_mode: true,
             busy: true,
             auth_url: None,
             progress: None,
             status_text: "Menghubungkan ke Google Drive...".to_string(),
             status_is_error: false,
+            activity_log: Vec::new(),
+            show_log_modal: false,
             preview: None,
             registry,
             settings,
@@ -449,6 +455,50 @@ impl GDriveApp {
 
         app.connect_drive(cc.egui_ctx.clone());
         app
+    }
+
+    fn push_log(&mut self, entry: &str) {
+        self.activity_log.push(entry.to_string());
+        if self.activity_log.len() > 100 {
+            self.activity_log.remove(0);
+        }
+    }
+
+    fn copy_item(&mut self, item: DriveItem, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = format!("Membuat salinan {}...", item.name);
+
+        self.rt.spawn(async move {
+            let meta = File {
+                name: Some(format!("Salinan - {}", item.name)),
+                ..Default::default()
+            };
+            match hub
+                .files()
+                .copy(meta, &item.id)
+                .add_scope(Scope::Full)
+                .supports_all_drives(true)
+                .doit()
+                .await
+            {
+                Ok(c) => {
+                    let cname = c.1.name.unwrap_or_else(|| item.name.clone());
+                    let _ = tx.send(BgMessage::ActionDone(
+                        format!("Salinan dibuat: {cname}"),
+                        true,
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal membuat salinan: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn current_folder_id(&self) -> String {
@@ -1828,6 +1878,7 @@ impl eframe::App for GDriveApp {
                     self.busy = false;
                     self.progress = None;
                     self.status_is_error = false;
+                    self.push_log(&s);
                     self.status_text = s;
                     if refresh {
                         need_refresh = true;
@@ -1837,6 +1888,7 @@ impl eframe::App for GDriveApp {
                     self.busy = false;
                     self.progress = None;
                     self.status_is_error = false;
+                    self.push_log(&s);
                     self.status_text = s;
                     self.last_download_dir = Some(dir);
                 }
@@ -1844,6 +1896,7 @@ impl eframe::App for GDriveApp {
                     self.busy = false;
                     self.progress = None;
                     self.status_is_error = true;
+                    self.push_log(&format!("ERROR: {e}"));
                     self.status_text = e;
                 }
             }
@@ -1870,6 +1923,7 @@ impl eframe::App for GDriveApp {
             self.preview = None;
             self.show_accounts_modal = false;
             self.show_settings_modal = false;
+            self.show_log_modal = false;
             self.show_new_folder = false;
             self.show_sync_modal = false;
             self.confirm_empty_trash = false;
@@ -1922,19 +1976,21 @@ impl eframe::App for GDriveApp {
             self.upload_paths(dropped, ctx.clone());
         }
 
-        // Top Header + Navigation
-        egui::Panel::top("top_bar")
+        // Left Sidebar (Navigation + Primary Actions + Visual Storage Quota)
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .default_size(205.0)
             .frame(
                 egui::Frame::new()
                     .fill(pal.panel)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .inner_margin(egui::Margin::symmetric(14, 14))
                     .stroke(egui::Stroke::new(1.0, pal.border)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(pal.accent)
-                        .corner_radius(6.0)
+                        .corner_radius(7.0)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.label(
@@ -1944,20 +2000,180 @@ impl eframe::App for GDriveApp {
                                     .color(egui::Color32::WHITE),
                             );
                         });
-
                     ui.heading(
                         egui::RichText::new("Google Drive")
-                            .size(18.0)
+                            .size(17.0)
                             .strong()
                             .color(pal.text_primary),
                     );
+                });
 
-                    ui.add_space(10.0);
+                ui.add_space(12.0);
+                let can_act = self.hub.is_some() && !self.busy;
+                let in_drive = self.tab == ViewTab::MyDrive;
 
+                let upload_btn = egui::Button::new(
+                    egui::RichText::new("+ Upload File")
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(pal.accent)
+                .min_size(egui::vec2(ui.available_width(), 32.0));
+                if ui.add_enabled(can_act && in_drive, upload_btn).clicked() {
+                    if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                        self.upload_paths(paths, ctx.clone());
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - 6.0) * 0.5;
+                    if ui
+                        .add_enabled(
+                            can_act && in_drive,
+                            egui::Button::new("+ Folder").min_size(egui::vec2(half, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.new_folder_name.clear();
+                        self.show_new_folder = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            can_act && in_drive,
+                            egui::Button::new("+ ZIP").min_size(egui::vec2(half, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            self.upload_as_zip(paths, ctx.clone());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - 6.0) * 0.5;
+                    if ui
+                        .add_enabled(
+                            can_act && in_drive,
+                            egui::Button::new("Up Folder").min_size(egui::vec2(half, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.upload_paths(vec![folder], ctx.clone());
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            can_act && in_drive,
+                            egui::Button::new("Sync").min_size(egui::vec2(half, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.show_sync_modal = true;
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                for tab_opt in [
+                    ViewTab::MyDrive,
+                    ViewTab::SharedDrives,
+                    ViewTab::Starred,
+                    ViewTab::Shared,
+                    ViewTab::Trash,
+                ] {
+                    let selected = self.tab == tab_opt;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(tab_opt.label())
+                            .size(13.5)
+                            .strong()
+                            .color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                pal.text_primary
+                            }),
+                    )
+                    .fill(if selected {
+                        pal.accent
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .min_size(egui::vec2(ui.available_width(), 28.0));
+
+                    if ui.add_enabled(!self.busy || selected, btn).clicked() && !selected {
+                        self.tab = tab_opt;
+                        self.breadcrumbs = if tab_opt == ViewTab::SharedDrives {
+                            vec![("drives_root".to_string(), "Drive Bersama".to_string())]
+                        } else {
+                            vec![("root".to_string(), "My Drive".to_string())]
+                        };
+                        self.search_query.clear();
+                        self.preview = None;
+                        self.refresh_current(ctx.clone(), None);
+                    }
+                    ui.add_space(2.0);
+                }
+
+                // Push quota to bottom of sidebar
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    if let Some(q) = &self.quota {
+                        if let Some(lim) = q.limit_bytes {
+                            if lim > 0 {
+                                let ratio = (q.used_bytes as f32 / lim as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(ratio)
+                                        .desired_width(ui.available_width())
+                                        .desired_height(8.0),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        format_size(Some(q.used_bytes)),
+                                        format_size(Some(lim))
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Terpakai: {}",
+                                    format_size(Some(q.used_bytes))
+                                ))
+                                .size(11.5)
+                                .color(pal.text_secondary),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new("Penyimpanan")
+                                .size(12.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.separator();
+                    }
+                });
+            });
+
+        // Clean Top Header (Search + View Toggle + App Controls)
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .stroke(egui::Stroke::new(1.0, pal.border)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("Cari file... (Ctrl+F)")
-                            .desired_width(180.0),
+                            .desired_width(250.0),
                     );
                     if self.focus_search {
                         search_resp.request_focus();
@@ -1969,9 +2185,15 @@ impl eframe::App for GDriveApp {
                     if (ui.button("Cari").clicked() || enter_pressed) && !self.busy {
                         self.refresh_current(ctx.clone(), None);
                     }
-                    if !self.search_query.is_empty() && ui.button("Reset").clicked() && !self.busy
-                    {
+                    let has_filter = !self.search_query.is_empty()
+                        || self.type_filter != TypeFilter::All
+                        || self.search_time_filter != SearchTimeFilter::Anytime
+                        || self.search_in_folder_only;
+                    if has_filter && ui.button("Reset Filter").clicked() && !self.busy {
                         self.search_query.clear();
+                        self.type_filter = TypeFilter::All;
+                        self.search_time_filter = SearchTimeFilter::Anytime;
+                        self.search_in_folder_only = false;
                         self.refresh_current(ctx.clone(), None);
                     }
 
@@ -1991,94 +2213,26 @@ impl eframe::App for GDriveApp {
                             apply_theme(&ctx, self.dark_mode);
                         }
 
-                        let can_act = self.hub.is_some() && !self.busy;
+                        let view_label = if self.view_grid { "List" } else { "Grid" };
+                        if ui.button(view_label).clicked() {
+                            self.view_grid = !self.view_grid;
+                        }
 
+                        let can_act = self.hub.is_some() && !self.busy;
                         if ui
                             .add_enabled(can_act, egui::Button::new("Refresh"))
                             .clicked()
                         {
                             self.refresh_current(ctx.clone(), None);
                         }
-
-                        if self.tab == ViewTab::MyDrive {
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("Sync Folder"))
-                                .clicked()
-                            {
-                                self.show_sync_modal = true;
-                            }
-
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("+ Folder"))
-                                .clicked()
-                            {
-                                self.new_folder_name.clear();
-                                self.show_new_folder = true;
-                            }
-
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("+ Upload Folder"))
-                                .clicked()
-                            {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    self.upload_paths(vec![folder], ctx.clone());
-                                }
-                            }
-
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("+ ZIP"))
-                                .clicked()
-                            {
-                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                    self.upload_as_zip(paths, ctx.clone());
-                                }
-                            }
-
-                            let upload_btn = egui::Button::new(
-                                egui::RichText::new("+ Upload")
-                                    .color(egui::Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(pal.accent);
-                            if ui.add_enabled(can_act, upload_btn).clicked() {
-                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                    self.upload_paths(paths, ctx.clone());
-                                }
-                            }
-                        }
                     });
                 });
 
                 ui.add_space(8.0);
 
-                // View Tabs + Breadcrumbs + Bulk Actions + Sort
+                // Breadcrumbs + Bulk Actions + Filters + Sort
                 ui.horizontal(|ui| {
-                    for tab_opt in [
-                        ViewTab::MyDrive,
-                        ViewTab::SharedDrives,
-                        ViewTab::Starred,
-                        ViewTab::Shared,
-                        ViewTab::Trash,
-                    ] {
-                        let selected = self.tab == tab_opt;
-                        if ui.selectable_label(selected, tab_opt.label()).clicked()
-                            && !selected
-                            && !self.busy
-                        {
-                            self.tab = tab_opt;
-                            self.breadcrumbs = if tab_opt == ViewTab::SharedDrives {
-                                vec![("drives_root".to_string(), "Drive Bersama".to_string())]
-                            } else {
-                                vec![("root".to_string(), "My Drive".to_string())]
-                            };
-                            self.search_query.clear();
-                            self.preview = None;
-                            self.refresh_current(ctx.clone(), None);
-                        }
-                    }
-
                     if self.tab == ViewTab::MyDrive || self.tab == ViewTab::SharedDrives {
-                        ui.separator();
                         if self.breadcrumbs.len() > 1 {
                             if ui.small_button("← Kembali").clicked() && !self.busy {
                                 self.breadcrumbs.pop();
@@ -2107,6 +2261,12 @@ impl eframe::App for GDriveApp {
                             self.search_query.clear();
                             self.refresh_current(ctx.clone(), None);
                         }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(self.tab.label())
+                                .strong()
+                                .color(pal.text_primary),
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2280,6 +2440,14 @@ impl eframe::App for GDriveApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let log_label = if self.activity_log.is_empty() {
+                            "Log".to_string()
+                        } else {
+                            format!("Log ({})", self.activity_log.len())
+                        };
+                        if ui.small_button(log_label).clicked() {
+                            self.show_log_modal = true;
+                        }
                         if let Some(q) = &self.quota {
                             let quota_str = match q.limit_bytes {
                                 Some(lim) if lim > 0 => format!(
@@ -2453,6 +2621,7 @@ impl eframe::App for GDriveApp {
                 let mut download_req: Option<DriveItem> = None;
                 let mut preview_req: Option<DriveItem> = None;
                 let mut rename_req: Option<DriveItem> = None;
+                let mut copy_req: Option<DriveItem> = None;
                 let mut move_req: Option<DriveItem> = None;
                 let mut detail_req: Option<DriveItem> = None;
                 let mut share_req: Option<DriveItem> = None;
@@ -2462,10 +2631,174 @@ impl eframe::App for GDriveApp {
                 let mut copied_link: Option<String> = None;
                 let mut load_more = false;
 
+                let filtered_items: Vec<DriveItem> = self
+                    .items
+                    .iter()
+                    .filter(|i| self.type_filter.matches(i))
+                    .cloned()
+                    .collect();
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for item in self.items.iter().filter(|i| self.type_filter.matches(i)) {
+                        if self.view_grid {
+                            let avail = ui.available_width();
+                            let cols = ((avail / 250.0).floor() as usize).clamp(1, 3);
+                            let card_w = (avail - (cols as f32 - 1.0) * 10.0) / cols as f32;
+                            for chunk in filtered_items.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    for item in chunk {
+                                        let (badge_text, badge_bg, badge_fg) = item_badge(item);
+                                        let card_resp = egui::Frame::new()
+                                            .fill(pal.card)
+                                            .corner_radius(8.0)
+                                            .inner_margin(egui::Margin::symmetric(12, 10))
+                                            .stroke(egui::Stroke::new(1.0, pal.card_border))
+                                            .show(ui, |ui| {
+                                                ui.set_width(card_w - 26.0);
+                                                ui.horizontal(|ui| {
+                                                    let mut checked =
+                                                        self.selected_ids.contains(&item.id);
+                                                    if ui.checkbox(&mut checked, "").changed() {
+                                                        if checked {
+                                                            self.selected_ids
+                                                                .insert(item.id.clone());
+                                                        } else {
+                                                            self.selected_ids.remove(&item.id);
+                                                        }
+                                                    }
+                                                    egui::Frame::new()
+                                                        .fill(badge_bg)
+                                                        .corner_radius(5.0)
+                                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(badge_text)
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(badge_fg),
+                                                            );
+                                                        });
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let can_act =
+                                                                self.hub.is_some() && !self.busy;
+                                                            let star_txt = if item.starred {
+                                                                "★"
+                                                            } else {
+                                                                "☆"
+                                                            };
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_act,
+                                                                    egui::Button::new(star_txt)
+                                                                        .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                star_req = Some(item.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.name)
+                                                            .size(13.5)
+                                                            .strong()
+                                                            .color(pal.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let sub = if item.is_folder {
+                                                    format!("Folder • {}", item.modified_str)
+                                                } else {
+                                                    format!(
+                                                        "{} • {}",
+                                                        format_size(item.size_bytes),
+                                                        item.modified_str
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(sub)
+                                                        .size(11.0)
+                                                        .color(pal.text_secondary),
+                                                );
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    let can_act =
+                                                        self.hub.is_some() && !self.busy;
+                                                    if self.tab == ViewTab::Trash {
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Pulihkan")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            restore_req = Some(item.clone());
+                                                        }
+                                                    } else if item.is_folder {
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Buka").small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_folder = Some((
+                                                                item.id.clone(),
+                                                                item.name.clone(),
+                                                            ));
+                                                        }
+                                                    } else {
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Download")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            download_req = Some(item.clone());
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Preview")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            preview_req = Some(item.clone());
+                                                        }
+                                                    }
+                                                });
+                                            })
+                                            .response;
+                                        if item.is_folder
+                                            && (self.tab == ViewTab::MyDrive
+                                                || self.tab == ViewTab::SharedDrives)
+                                            && card_resp
+                                                .interact(egui::Sense::click())
+                                                .double_clicked()
+                                            && !self.busy
+                                        {
+                                            open_folder =
+                                                Some((item.id.clone(), item.name.clone()));
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                        } else {
+                        for item in &filtered_items {
                             let row_resp = egui::Frame::new()
                                 .fill(pal.card)
                                 .corner_radius(8.0)
@@ -2568,6 +2901,12 @@ impl eframe::App for GDriveApp {
                                                     }
                                                     if ui.add_enabled(can_act, egui::Button::new("Rename")).clicked() {
                                                         rename_req = Some(item.clone());
+                                                        ui.close();
+                                                    }
+                                                    if !item.is_folder
+                                                        && ui.add_enabled(can_act, egui::Button::new("Buat Salinan")).clicked()
+                                                    {
+                                                        copy_req = Some(item.clone());
                                                         ui.close();
                                                     }
                                                     if ui.add_enabled(can_act, egui::Button::new("Pindah")).clicked() {
@@ -2673,6 +3012,12 @@ impl eframe::App for GDriveApp {
                                         rename_req = Some(item.clone());
                                         ui.close();
                                     }
+                                    if !item.is_folder
+                                        && ui.add_enabled(can_act, egui::Button::new("Buat Salinan")).clicked()
+                                    {
+                                        copy_req = Some(item.clone());
+                                        ui.close();
+                                    }
                                     if ui.add_enabled(can_act, egui::Button::new("Pindah")).clicked() {
                                         move_req = Some(item.clone());
                                         ui.close();
@@ -2702,6 +3047,7 @@ impl eframe::App for GDriveApp {
                             }
 
                             ui.add_space(6.0);
+                        }
                         }
 
                         if self.next_page_token.is_some() {
@@ -2739,6 +3085,9 @@ impl eframe::App for GDriveApp {
                 if let Some(item) = rename_req {
                     let current = item.name.clone();
                     self.rename_target = Some((item, current));
+                }
+                if let Some(item) = copy_req {
+                    self.copy_item(item, ctx.clone());
                 }
                 if let Some(item) = move_req {
                     self.open_move_modal(item, ctx.clone());
@@ -3273,6 +3622,41 @@ impl eframe::App for GDriveApp {
             } else if let Some(rev) = rev_download {
                 self.detail_target = None;
                 self.download_revision(item, rev, ctx.clone());
+            }
+        }
+
+        // Modal: Log Aktivitas
+        if self.show_log_modal {
+            let mut close_log = false;
+            egui::Window::new("Log Aktivitas")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .min_scrolled_height(140.0)
+                        .show(ui, |ui| {
+                            if self.activity_log.is_empty() {
+                                ui.label("Belum ada aktivitas di sesi ini.");
+                            } else {
+                                for line in self.activity_log.iter().rev() {
+                                    ui.label(line);
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Bersihkan Log").clicked() {
+                            self.activity_log.clear();
+                        }
+                        if ui.button("Tutup").clicked() {
+                            close_log = true;
+                        }
+                    });
+                });
+            if close_log {
+                self.show_log_modal = false;
             }
         }
 
