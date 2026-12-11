@@ -11,6 +11,8 @@ google-drive3 = "7"
 http-body-util = "0.1.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1.54.1", features = ["full"] }
 yup-oauth2 = "12"
 

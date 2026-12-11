@@ -77,6 +77,19 @@ impl SortMode {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct AccountEntry {
+    id: String,
+    email: String,
+    token_file: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct AccountRegistry {
+    active_id: Option<String>,
+    accounts: Vec<AccountEntry>,
+}
+
 struct QuotaInfo {
     email: String,
     used_bytes: i64,
@@ -204,6 +217,8 @@ struct GDriveApp {
     status_is_error: bool,
 
     preview: Option<PreviewState>,
+    registry: AccountRegistry,
+    show_accounts_modal: bool,
     show_new_folder: bool,
     new_folder_name: String,
     rename_target: Option<(DriveItem, String)>,
@@ -218,6 +233,7 @@ impl GDriveApp {
 
         let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
         let (tx, rx) = mpsc::channel();
+        let registry = load_or_migrate_registry();
 
         let mut app = Self {
             rt,
@@ -239,6 +255,8 @@ impl GDriveApp {
             status_text: "Menghubungkan ke Google Drive...".to_string(),
             status_is_error: false,
             preview: None,
+            registry,
+            show_accounts_modal: false,
             show_new_folder: false,
             new_folder_name: String::new(),
             rename_target: None,
@@ -273,8 +291,9 @@ impl GDriveApp {
         let tx = self.tx.clone();
         let order_by = self.sort_mode.order_by().to_string();
         let ui_ctx = ctx.clone();
+        let token_rel = self.active_token_file();
         self.rt.spawn(async move {
-            match init_hub(tx.clone(), ui_ctx.clone()).await {
+            match init_hub(tx.clone(), ui_ctx.clone(), &token_rel).await {
                 Ok(hub) => {
                     let hub = Arc::new(hub);
                     let quota = fetch_quota(&hub).await.ok();
@@ -312,12 +331,71 @@ impl GDriveApp {
         });
     }
 
-    fn logout_and_reconnect(&mut self, ctx: egui::Context) {
-        let _ = std::fs::remove_file(resolve_app_file("tokencache.json"));
+    fn active_token_file(&self) -> String {
+        if let Some(active) = &self.registry.active_id {
+            if let Some(acc) = self.registry.accounts.iter().find(|a| &a.id == active) {
+                return acc.token_file.clone();
+            }
+        }
+        "accounts/acc_1.json".to_string()
+    }
+
+    fn active_account_label(&self) -> String {
+        if let Some(active) = &self.registry.active_id {
+            if let Some(acc) = self.registry.accounts.iter().find(|a| &a.id == active) {
+                return acc.email.clone();
+            }
+        }
+        "Akun".to_string()
+    }
+
+    fn switch_account(&mut self, account_id: String, ctx: egui::Context) {
+        self.registry.active_id = Some(account_id);
+        save_registry(&self.registry);
         self.tab = ViewTab::MyDrive;
         self.breadcrumbs = vec![("root".to_string(), "My Drive".to_string())];
         self.search_query.clear();
         self.connect_drive(ctx);
+    }
+
+    fn add_new_account(&mut self, ctx: egui::Context) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(1);
+        let id = format!("acc_{ts}");
+        let token_file = format!("accounts/{id}.json");
+        self.registry.accounts.push(AccountEntry {
+            id: id.clone(),
+            email: "Akun Baru (Menunggu Login)".to_string(),
+            token_file,
+        });
+        self.registry.active_id = Some(id);
+        save_registry(&self.registry);
+        self.tab = ViewTab::MyDrive;
+        self.breadcrumbs = vec![("root".to_string(), "My Drive".to_string())];
+        self.search_query.clear();
+        self.connect_drive(ctx);
+    }
+
+    fn remove_account(&mut self, account_id: &str, ctx: egui::Context) {
+        if let Some(pos) = self.registry.accounts.iter().position(|a| a.id == account_id) {
+            let removed = self.registry.accounts.remove(pos);
+            let _ = std::fs::remove_file(resolve_app_file(&removed.token_file));
+        }
+        if self.registry.active_id.as_deref() == Some(account_id) {
+            self.registry.active_id = self.registry.accounts.first().map(|a| a.id.clone());
+            if self.registry.accounts.is_empty() {
+                self.add_new_account(ctx);
+                return;
+            }
+            save_registry(&self.registry);
+            self.tab = ViewTab::MyDrive;
+            self.breadcrumbs = vec![("root".to_string(), "My Drive".to_string())];
+            self.connect_drive(ctx);
+        } else {
+            save_registry(&self.registry);
+        }
     }
 
     fn refresh_current(&mut self, ctx: egui::Context, page_token: Option<String>) {
@@ -750,6 +828,18 @@ impl eframe::App for GDriveApp {
             match msg {
                 BgMessage::Connected { hub, quota } => {
                     self.hub = Some(hub);
+                    if let Some(q) = &quota {
+                        if let Some(active) = &self.registry.active_id {
+                            if let Some(acc) =
+                                self.registry.accounts.iter_mut().find(|a| &a.id == active)
+                            {
+                                if acc.email != q.email {
+                                    acc.email = q.email.clone();
+                                    save_registry(&self.registry);
+                                }
+                            }
+                        }
+                    }
                     self.quota = quota;
                     self.auth_url = None;
                 }
@@ -897,8 +987,9 @@ impl eframe::App for GDriveApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Ganti Akun").clicked() && !self.busy {
-                            self.logout_and_reconnect(ctx.clone());
+                        let acc_label = format!("Akun: {}", self.active_account_label());
+                        if ui.button(acc_label).clicked() {
+                            self.show_accounts_modal = true;
                         }
 
                         let theme_label = if self.dark_mode { "Terang" } else { "Gelap" };
@@ -1586,6 +1677,102 @@ impl eframe::App for GDriveApp {
             }
         }
 
+        // Modal: Kelola Akun (Multi-Akun)
+        if self.show_accounts_modal {
+            let mut switch_to: Option<String> = None;
+            let mut remove_id: Option<String> = None;
+            let mut add_new = false;
+            let mut close_modal = false;
+
+            egui::Window::new("Kelola Akun Google Drive")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new("Daftar akun tersimpan:")
+                            .size(13.0)
+                            .color(pal.text_secondary),
+                    );
+                    ui.add_space(6.0);
+
+                    for acc in &self.registry.accounts {
+                        let is_active = self.registry.active_id.as_deref() == Some(&acc.id);
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if is_active { pal.accent } else { pal.card_border },
+                            ))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&acc.email)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(!self.busy, egui::Button::new("Hapus"))
+                                                .clicked()
+                                            {
+                                                remove_id = Some(acc.id.clone());
+                                            }
+                                            if is_active {
+                                                ui.label(
+                                                    egui::RichText::new("Aktif")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(pal.link),
+                                                );
+                                            } else if ui
+                                                .add_enabled(!self.busy, egui::Button::new("Pilih"))
+                                                .clicked()
+                                            {
+                                                switch_to = Some(acc.id.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let add_btn = egui::Button::new(
+                            egui::RichText::new("+ Tambah Akun Baru")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(pal.accent);
+                        if ui.add_enabled(!self.busy, add_btn).clicked() {
+                            add_new = true;
+                        }
+                        if ui.button("Tutup").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+            if close_modal {
+                self.show_accounts_modal = false;
+            }
+            if let Some(id) = switch_to {
+                self.show_accounts_modal = false;
+                self.switch_account(id, ctx.clone());
+            } else if let Some(id) = remove_id {
+                self.remove_account(&id, ctx.clone());
+            } else if add_new {
+                self.show_accounts_modal = false;
+                self.add_new_account(ctx.clone());
+            }
+        }
+
         // Modal: Konfirmasi Hapus (Trash / Permanen)
         if let Some(item) = self.confirm_delete.clone() {
             egui::Window::new("Hapus Item")
@@ -1818,6 +2005,47 @@ impl yup_oauth2::authenticator_delegate::InstalledFlowDelegate for GuiFlowDelega
     }
 }
 
+fn load_or_migrate_registry() -> AccountRegistry {
+    let reg_path = resolve_app_file("accounts/registry.json");
+    if let Ok(raw) = std::fs::read_to_string(&reg_path) {
+        if let Ok(reg) = serde_json::from_str::<AccountRegistry>(&raw) {
+            if !reg.accounts.is_empty() {
+                return reg;
+            }
+        }
+    }
+
+    let acc_dir = resolve_app_file("accounts");
+    let _ = std::fs::create_dir_all(&acc_dir);
+
+    let legacy = resolve_app_file("tokencache.json");
+    let first_token = resolve_app_file("accounts/acc_1.json");
+    if legacy.exists() && !first_token.exists() {
+        let _ = std::fs::rename(&legacy, &first_token);
+    }
+
+    let reg = AccountRegistry {
+        active_id: Some("acc_1".to_string()),
+        accounts: vec![AccountEntry {
+            id: "acc_1".to_string(),
+            email: "Akun Utama".to_string(),
+            token_file: "accounts/acc_1.json".to_string(),
+        }],
+    };
+    save_registry(&reg);
+    reg
+}
+
+fn save_registry(reg: &AccountRegistry) {
+    let reg_path = resolve_app_file("accounts/registry.json");
+    if let Some(parent) = reg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(reg) {
+        let _ = std::fs::write(reg_path, json);
+    }
+}
+
 fn resolve_app_file(name: &str) -> PathBuf {
     let direct = PathBuf::from(name);
     if direct.exists() {
@@ -1829,12 +2057,14 @@ fn resolve_app_file(name: &str) -> PathBuf {
             if next_to_exe.exists() {
                 return next_to_exe;
             }
-            // Also support running target\release\gdrive-rust.exe from repo
             if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
                 let in_root = repo_root.join(name);
-                if in_root.exists() || name == "tokencache.json" {
+                if in_root.exists() {
                     return in_root;
                 }
+            }
+            if dir.join("client_secret.json").exists() {
+                return next_to_exe;
             }
         }
     }
@@ -1844,6 +2074,7 @@ fn resolve_app_file(name: &str) -> PathBuf {
 async fn init_hub(
     tx: mpsc::Sender<BgMessage>,
     ctx: egui::Context,
+    token_rel_path: &str,
 ) -> Result<Hub, Box<dyn std::error::Error + Send + Sync>> {
     let secret_path = resolve_app_file("client_secret.json");
     if !secret_path.exists() {
@@ -1854,7 +2085,10 @@ async fn init_hub(
     }
 
     let secret = yup_oauth2::read_application_secret(&secret_path).await?;
-    let token_path = resolve_app_file("tokencache.json");
+    let token_path = resolve_app_file(token_rel_path);
+    if let Some(parent) = token_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
 
     let auth_connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_native_roots()?

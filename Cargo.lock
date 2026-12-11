@@ -1219,6 +1219,8 @@ dependencies = [
  "http-body-util",
  "image",
  "rfd",
+ "serde",
+ "serde_json",
  "tokio",
  "yup-oauth2",
 ]
