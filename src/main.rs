@@ -170,6 +170,7 @@ enum BgMessage {
         append: bool,
     },
     FoldersForMove(Vec<DriveItem>),
+    AuthUrl(String),
     PreviewLoaded {
         item_name: String,
         bytes: Vec<u8>,
@@ -197,6 +198,7 @@ struct GDriveApp {
     dark_mode: bool,
 
     busy: bool,
+    auth_url: Option<String>,
     progress: Option<Arc<TransferProgress>>,
     status_text: String,
     status_is_error: bool,
@@ -232,6 +234,7 @@ impl GDriveApp {
             sort_mode: SortMode::Name,
             dark_mode: true,
             busy: true,
+            auth_url: None,
             progress: None,
             status_text: "Menghubungkan ke Google Drive...".to_string(),
             status_is_error: false,
@@ -257,9 +260,11 @@ impl GDriveApp {
 
     fn connect_drive(&mut self, ctx: egui::Context) {
         self.busy = true;
+        self.auth_url = None;
         self.hub = None;
         self.quota = None;
         self.items.clear();
+        self.next_page_token = None;
         self.selected_ids.clear();
         self.preview = None;
         self.status_is_error = false;
@@ -267,8 +272,9 @@ impl GDriveApp {
 
         let tx = self.tx.clone();
         let order_by = self.sort_mode.order_by().to_string();
+        let ui_ctx = ctx.clone();
         self.rt.spawn(async move {
-            match init_hub().await {
+            match init_hub(tx.clone(), ui_ctx.clone()).await {
                 Ok(hub) => {
                     let hub = Arc::new(hub);
                     let quota = fetch_quota(&hub).await.ok();
@@ -307,7 +313,7 @@ impl GDriveApp {
     }
 
     fn logout_and_reconnect(&mut self, ctx: egui::Context) {
-        let _ = std::fs::remove_file("tokencache.json");
+        let _ = std::fs::remove_file(resolve_app_file("tokencache.json"));
         self.tab = ViewTab::MyDrive;
         self.breadcrumbs = vec![("root".to_string(), "My Drive".to_string())];
         self.search_query.clear();
@@ -745,6 +751,12 @@ impl eframe::App for GDriveApp {
                 BgMessage::Connected { hub, quota } => {
                     self.hub = Some(hub);
                     self.quota = quota;
+                    self.auth_url = None;
+                }
+                BgMessage::AuthUrl(url) => {
+                    self.auth_url = Some(url);
+                    self.status_is_error = false;
+                    self.status_text = "Menunggu login Google di browser...".to_string();
                 }
                 BgMessage::FilesLoaded {
                     items,
@@ -1183,6 +1195,49 @@ impl eframe::App for GDriveApp {
                                     .strong()
                                     .color(pal.link),
                                 );
+                            });
+                        });
+                    return;
+                }
+
+                if let Some(url) = self.auth_url.clone() {
+                    egui::Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(20, 16))
+                        .stroke(egui::Stroke::new(1.5, pal.accent))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Login Google Diperlukan")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Browser akan terbuka otomatis. Jika belum terbuka, klik tombol di bawah:",
+                                    )
+                                    .size(13.0)
+                                    .color(pal.text_secondary),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("Buka Login Google di Browser")
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .clicked()
+                                    {
+                                        ctx.open_url(egui::OpenUrl::new_tab(&url));
+                                    }
+                                    if ui.button("Salin Link Login").clicked() {
+                                        ctx.copy_text(url);
+                                    }
+                                });
                             });
                         });
                     return;
@@ -1744,15 +1799,62 @@ fn count_total_bytes(paths: &[PathBuf]) -> u64 {
     total
 }
 
-async fn init_hub() -> Result<Hub, Box<dyn std::error::Error + Send + Sync>> {
-    if !Path::new("client_secret.json").exists() {
+struct GuiFlowDelegate {
+    tx: mpsc::Sender<BgMessage>,
+    ctx: egui::Context,
+}
+
+impl yup_oauth2::authenticator_delegate::InstalledFlowDelegate for GuiFlowDelegate {
+    fn present_user_url<'a>(
+        &'a self,
+        url: &'a str,
+        _need_code: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+        let url_owned = url.to_string();
+        let _ = self.tx.send(BgMessage::AuthUrl(url_owned.clone()));
+        self.ctx.open_url(egui::OpenUrl::new_tab(&url_owned));
+        self.ctx.request_repaint();
+        Box::pin(async move { Ok(String::new()) })
+    }
+}
+
+fn resolve_app_file(name: &str) -> PathBuf {
+    let direct = PathBuf::from(name);
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let next_to_exe = dir.join(name);
+            if next_to_exe.exists() {
+                return next_to_exe;
+            }
+            // Also support running target\release\gdrive-rust.exe from repo
+            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
+                let in_root = repo_root.join(name);
+                if in_root.exists() || name == "tokencache.json" {
+                    return in_root;
+                }
+            }
+        }
+    }
+    direct
+}
+
+async fn init_hub(
+    tx: mpsc::Sender<BgMessage>,
+    ctx: egui::Context,
+) -> Result<Hub, Box<dyn std::error::Error + Send + Sync>> {
+    let secret_path = resolve_app_file("client_secret.json");
+    if !secret_path.exists() {
         return Err(
             "File client_secret.json tidak ditemukan. Salin client_secret.example.json menjadi client_secret.json dan isi kredensial OAuth Anda."
                 .into(),
         );
     }
 
-    let secret = yup_oauth2::read_application_secret("client_secret.json").await?;
+    let secret = yup_oauth2::read_application_secret(&secret_path).await?;
+    let token_path = resolve_app_file("tokencache.json");
 
     let auth_connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_native_roots()?
@@ -1769,7 +1871,8 @@ async fn init_hub() -> Result<Hub, Box<dyn std::error::Error + Send + Sync>> {
         yup_oauth2::InstalledFlowReturnMethod::HTTPRedirect,
         yup_oauth2::client::CustomHyperClientBuilder::from(auth_client),
     )
-    .persist_tokens_to_disk("tokencache.json")
+    .flow_delegate(Box::new(GuiFlowDelegate { tx, ctx }))
+    .persist_tokens_to_disk(token_path)
     .build()
     .await?;
 
