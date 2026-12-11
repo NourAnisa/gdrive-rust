@@ -11,3 +11,4 @@ tokencache.json
 # Windows shortcuts & local built binary
 *.lnk
 gdrive-rust.exe
+/.bla-hardened/

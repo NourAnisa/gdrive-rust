@@ -1314,6 +1314,89 @@ impl GDriveApp {
         });
     }
 
+    fn download_revision(
+        &mut self,
+        item: DriveItem,
+        rev: RevisionEntry,
+        ctx: egui::Context,
+    ) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let dest_root = self.resolved_download_dir();
+        let total = rev.size_bytes.unwrap_or(0).max(0) as u64;
+        let progress = Arc::new(TransferProgress::new(total));
+        self.progress = Some(progress.clone());
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = format!("Mendownload {} (v{})...", item.name, rev.id);
+
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = hub
+                .revisions()
+                .get(&item.id, &rev.id)
+                .add_scope(Scope::Full)
+                .param("alt", "media")
+                .doit()
+                .await;
+            let (response, _) = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal download revisi: {e}")));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let fname = format!("v{}_{}", rev.id, item.name);
+            let out_path = unique_download_path(&dest_root, &fname);
+            let mut out_file = match std::fs::File::create(&out_path) {
+                Ok(f) => io::BufWriter::new(f),
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal buat file: {e}")));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let mut body = response.into_body();
+            while let Some(frame_res) = body.frame().await {
+                if progress.is_cancelled() {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&out_path);
+                    let _ = tx.send(BgMessage::Error("Transfer dibatalkan".to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+                match frame_res {
+                    Ok(frame) => {
+                        if let Some(chunk) = frame.data_ref() {
+                            if let Err(e) = out_file.write_all(chunk) {
+                                let _ = tx.send(BgMessage::Error(format!("Gagal tulis file: {e}")));
+                                ctx.request_repaint();
+                                return;
+                            }
+                            progress.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::Error(format!("Gagal baca stream: {e}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let _ = out_file.flush();
+            let _ = tx.send(BgMessage::DownloadDone(
+                format!("Revisi v{} tersimpan di: {}", rev.id, out_path.display()),
+                dest_root,
+            ));
+            ctx.request_repaint();
+        });
+    }
+
     fn empty_trash(&mut self, ctx: egui::Context) {
         let Some(hub) = self.hub.clone() else {
             return;
@@ -1563,6 +1646,13 @@ impl eframe::App for GDriveApp {
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
             self.focus_search = true;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A))
+            && !ctx.egui_wants_keyboard_input()
+        {
+            for item in self.items.iter().filter(|i| self.type_filter.matches(i)) {
+                self.selected_ids.insert(item.id.clone());
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.preview = None;
@@ -1827,6 +1917,20 @@ impl eframe::App for GDriveApp {
                             .clicked()
                         {
                             self.type_filter = self.type_filter.next();
+                        }
+
+                        if !self.items.is_empty() {
+                            if self.selected_ids.is_empty() {
+                                if ui.small_button("Pilih Semua").clicked() {
+                                    for item in
+                                        self.items.iter().filter(|i| self.type_filter.matches(i))
+                                    {
+                                        self.selected_ids.insert(item.id.clone());
+                                    }
+                                }
+                            } else if ui.small_button("Batal Pilih").clicked() {
+                                self.selected_ids.clear();
+                            }
                         }
 
                         if !self.selected_ids.is_empty() {
@@ -2197,6 +2301,10 @@ impl eframe::App for GDriveApp {
                                                         ui.close();
                                                     }
                                                     if let Some(link) = &item.web_view_link {
+                                                        if ui.button("Buka di Browser").clicked() {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(link));
+                                                            ui.close();
+                                                        }
                                                         if ui.button("Salin Link").clicked() {
                                                             copied_link = Some(link.clone());
                                                             ui.close();
@@ -2296,6 +2404,10 @@ impl eframe::App for GDriveApp {
                                         ui.close();
                                     }
                                     if let Some(link) = &item.web_view_link {
+                                        if ui.button("Buka di Browser").clicked() {
+                                            ctx.open_url(egui::OpenUrl::new_tab(link));
+                                            ui.close();
+                                        }
                                         if ui.button("Salin Link").clicked() {
                                             copied_link = Some(link.clone());
                                             ui.close();
@@ -2772,6 +2884,7 @@ impl eframe::App for GDriveApp {
         // Modal: Detail & Riwayat Versi
         if let Some(item) = self.detail_target.clone() {
             let mut close_det = false;
+            let mut rev_download: Option<RevisionEntry> = None;
             egui::Window::new(format!("Detail: {}", item.name))
                 .collapsible(false)
                 .resizable(false)
@@ -2781,10 +2894,17 @@ impl eframe::App for GDriveApp {
                     ui.label(format!("Tipe: {}", item.mime_type));
                     ui.label(format!("Ukuran: {}", format_size(item.size_bytes)));
                     ui.label(format!("Diubah: {}", item.modified_str));
-                    if ui.small_button("Salin ID").clicked() {
-                        ctx.copy_text(item.id.clone());
-                        self.status_text = "ID disalin ke clipboard".to_string();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Salin ID").clicked() {
+                            ctx.copy_text(item.id.clone());
+                            self.status_text = "ID disalin ke clipboard".to_string();
+                        }
+                        if let Some(link) = &item.web_view_link {
+                            if ui.small_button("Buka di Browser").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(link));
+                            }
+                        }
+                    });
                     if !item.is_folder {
                         ui.separator();
                         ui.label(
@@ -2797,13 +2917,21 @@ impl eframe::App for GDriveApp {
                                 ui.label("Memuat / tidak ada riwayat versi.");
                             } else {
                                 for r in &self.detail_revisions {
-                                    ui.label(format!(
-                                        "v{} • {} • {} • {}",
-                                        r.id,
-                                        r.modified_str,
-                                        format_size(r.size_bytes),
-                                        r.author
-                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "v{} • {} • {} • {}",
+                                            r.id,
+                                            r.modified_str,
+                                            format_size(r.size_bytes),
+                                            r.author
+                                        ));
+                                        if ui
+                                            .add_enabled(!self.busy, egui::Button::new("Download").small())
+                                            .clicked()
+                                        {
+                                            rev_download = Some(r.clone());
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -2815,6 +2943,9 @@ impl eframe::App for GDriveApp {
                 });
             if close_det {
                 self.detail_target = None;
+            } else if let Some(rev) = rev_download {
+                self.detail_target = None;
+                self.download_revision(item, rev, ctx.clone());
             }
         }
 
