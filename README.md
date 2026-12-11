@@ -5,10 +5,11 @@ Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe
 ## Features
 
 - **Native & Lightweight:** No Electron/Chromium overhead; zero background CPU/RAM usage when closed.
-- **Browse & Search:** Navigate folders with breadcrumbs, double-click to open folders, and search files by name.
-- **Upload:** Pick files with the native file dialog or **drag & drop** directly onto the window.
-- **Download & Auto-Export:** Download files straight to `Downloads` (with automatic export for Google Docs → `.pdf`, Sheets → `.xlsx`, Slides → `.pptx`).
-- **Manage:** Create folders and delete items with a confirmation dialog.
+- **Browse, Search & Sort:** Navigate folders with breadcrumbs, double-click to open folders, search by name, sort by Name / Newest / Size, and paginate with "Muat lebih banyak".
+- **Multi-File Upload & Progress:** Resumable upload with live progress bar via native multi-file picker or **drag & drop**.
+- **Streaming Download & Auto-Export:** Stream downloads straight to `Downloads` with live progress bar (auto-exports Google Docs → `.pdf`, Sheets → `.xlsx`, Slides → `.pptx`) and collision-safe filenames.
+- **File Management:** Create folders, rename items, copy Drive links to clipboard, and move to Trash or delete permanently.
+- **Dark / Light Theme:** Switch between Dark and Light modes anytime.
 - **Windows App Icon:** Embedded multi-resolution `.ico` in the compiled `.exe`.
 
 ## Prerequisites
@@ -31,7 +32,7 @@ Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe
    ```bash
    cargo run --release
    ```
-   On first launch, a Google OAuth login URL will open/appear. After granting access, your token is cached locally in `tokencache.json`.
+   On first launch, a Google OAuth login URL will appear. After granting access, your token is cached locally in `tokencache.json`.
 
 ## Security Notice
 
