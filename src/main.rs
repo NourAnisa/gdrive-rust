@@ -1,13 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use eframe::egui;
-use google_drive3::api::{File, Scope};
+use google_drive3::api::{File, Permission, Scope};
 use google_drive3::{DriveHub, hyper_rustls, hyper_util, yup_oauth2};
 use http_body_util::BodyExt;
 
@@ -21,6 +21,7 @@ struct DriveItem {
     name: String,
     mime_type: String,
     is_folder: bool,
+    starred: bool,
     size_bytes: Option<i64>,
     modified_str: String,
     web_view_link: Option<String>,
@@ -30,6 +31,7 @@ struct DriveItem {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     MyDrive,
+    Starred,
     Shared,
     Trash,
 }
@@ -38,10 +40,72 @@ impl ViewTab {
     fn label(self) -> &'static str {
         match self {
             ViewTab::MyDrive => "My Drive",
+            ViewTab::Starred => "Berbintang",
             ViewTab::Shared => "Dibagikan",
             ViewTab::Trash => "Sampah",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeFilter {
+    All,
+    Folders,
+    Images,
+    Docs,
+    Videos,
+}
+
+impl TypeFilter {
+    fn label(self) -> &'static str {
+        match self {
+            TypeFilter::All => "Filter: Semua",
+            TypeFilter::Folders => "Filter: Folder",
+            TypeFilter::Images => "Filter: Gambar",
+            TypeFilter::Docs => "Filter: Dokumen",
+            TypeFilter::Videos => "Filter: Video",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            TypeFilter::All => TypeFilter::Folders,
+            TypeFilter::Folders => TypeFilter::Images,
+            TypeFilter::Images => TypeFilter::Docs,
+            TypeFilter::Docs => TypeFilter::Videos,
+            TypeFilter::Videos => TypeFilter::All,
+        }
+    }
+
+    fn matches(self, item: &DriveItem) -> bool {
+        match self {
+            TypeFilter::All => true,
+            TypeFilter::Folders => item.is_folder,
+            TypeFilter::Images => is_image_item(item),
+            TypeFilter::Docs => {
+                is_text_item(item)
+                    || item.mime_type.starts_with("application/vnd.google-apps.")
+                        && !item.is_folder
+                    || item.name.to_lowercase().ends_with(".pdf")
+            }
+            TypeFilter::Videos => {
+                let lower = item.name.to_lowercase();
+                item.mime_type.starts_with("video/")
+                    || lower.ends_with(".mp4")
+                    || lower.ends_with(".mkv")
+                    || lower.ends_with(".mov")
+                    || lower.ends_with(".avi")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PermEntry {
+    id: String,
+    perm_type: String,
+    role: String,
+    email: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +174,7 @@ struct PreviewState {
 struct TransferProgress {
     done: AtomicU64,
     total: AtomicU64,
+    cancelled: AtomicBool,
 }
 
 impl TransferProgress {
@@ -117,7 +182,16 @@ impl TransferProgress {
         Self {
             done: AtomicU64::new(0),
             total: AtomicU64::new(total),
+            cancelled: AtomicBool::new(false),
         }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     fn fraction(&self) -> Option<f32> {
@@ -155,6 +229,12 @@ struct ProgressReader<R> {
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.progress.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Transfer dibatalkan",
+            ));
+        }
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
@@ -183,6 +263,7 @@ enum BgMessage {
         append: bool,
     },
     FoldersForMove(Vec<DriveItem>),
+    PermissionsLoaded(Vec<PermEntry>),
     AuthUrl(String),
     PreviewLoaded {
         item_name: String,
@@ -208,6 +289,7 @@ struct GDriveApp {
     breadcrumbs: Vec<(String, String)>,
     search_query: String,
     sort_mode: SortMode,
+    type_filter: TypeFilter,
     dark_mode: bool,
 
     busy: bool,
@@ -224,6 +306,12 @@ struct GDriveApp {
     rename_target: Option<(DriveItem, String)>,
     move_target: Option<DriveItem>,
     move_folders: Vec<DriveItem>,
+    share_target: Option<DriveItem>,
+    share_perms: Vec<PermEntry>,
+    share_email: String,
+    share_role: String,
+    sync_local_dir: Option<PathBuf>,
+    show_sync_modal: bool,
     confirm_delete: Option<DriveItem>,
 }
 
@@ -248,6 +336,7 @@ impl GDriveApp {
             breadcrumbs: vec![("root".to_string(), "My Drive".to_string())],
             search_query: String::new(),
             sort_mode: SortMode::Name,
+            type_filter: TypeFilter::All,
             dark_mode: true,
             busy: true,
             auth_url: None,
@@ -262,6 +351,12 @@ impl GDriveApp {
             rename_target: None,
             move_target: None,
             move_folders: Vec::new(),
+            share_target: None,
+            share_perms: Vec::new(),
+            share_email: String::new(),
+            share_role: "reader".to_string(),
+            sync_local_dir: None,
+            show_sync_modal: false,
             confirm_delete: None,
         };
 
@@ -720,6 +815,290 @@ impl GDriveApp {
         });
     }
 
+    fn toggle_star(&mut self, item: DriveItem, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let new_star = !item.starred;
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = if new_star {
+            format!("Menandai bintang {}...", item.name)
+        } else {
+            format!("Menghapus bintang {}...", item.name)
+        };
+
+        self.rt.spawn(async move {
+            let meta = File {
+                starred: Some(new_star),
+                ..Default::default()
+            };
+            match hub
+                .files()
+                .update(meta, &item.id)
+                .add_scope(Scope::Full)
+                .doit_without_upload()
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.send(BgMessage::ActionDone(
+                        format!(
+                            "{}: {}",
+                            if new_star { "Ditandai bintang" } else { "Bintang dihapus" },
+                            item.name
+                        ),
+                        true,
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal ubah bintang: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_share_modal(&mut self, item: DriveItem, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let id = item.id.clone();
+        self.share_target = Some(item);
+        self.share_perms.clear();
+        self.share_email.clear();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok((_, plist)) = hub
+                .permissions()
+                .list(&id)
+                .add_scope(Scope::Full)
+                .param("fields", "permissions(id,type,role,emailAddress)")
+                .doit()
+                .await
+            {
+                let entries = plist
+                    .permissions
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| PermEntry {
+                        id: p.id.unwrap_or_default(),
+                        perm_type: p.type_.unwrap_or_default(),
+                        role: p.role.unwrap_or_default(),
+                        email: p.email_address,
+                    })
+                    .collect();
+                let _ = tx.send(BgMessage::PermissionsLoaded(entries));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn add_share_permission(
+        &mut self,
+        file_id: String,
+        perm_type: String,
+        role: String,
+        email: Option<String>,
+        ctx: egui::Context,
+    ) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = "Mengatur izin berbagi...".to_string();
+
+        self.rt.spawn(async move {
+            let perm = Permission {
+                type_: Some(perm_type),
+                role: Some(role),
+                email_address: email,
+                ..Default::default()
+            };
+            match hub
+                .permissions()
+                .create(perm, &file_id)
+                .add_scope(Scope::Full)
+                .doit()
+                .await
+            {
+                Ok(_) => {
+                    if let Ok((_, plist)) = hub
+                        .permissions()
+                        .list(&file_id)
+                        .add_scope(Scope::Full)
+                        .param("fields", "permissions(id,type,role,emailAddress)")
+                        .doit()
+                        .await
+                    {
+                        let entries = plist
+                            .permissions
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| PermEntry {
+                                id: p.id.unwrap_or_default(),
+                                perm_type: p.type_.unwrap_or_default(),
+                                role: p.role.unwrap_or_default(),
+                                email: p.email_address,
+                            })
+                            .collect();
+                        let _ = tx.send(BgMessage::PermissionsLoaded(entries));
+                    }
+                    let _ = tx.send(BgMessage::ActionDone(
+                        "Izin berbagi diperbarui".to_string(),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal berbagi: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn remove_share_permission(&mut self, file_id: String, perm_id: String, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.rt.spawn(async move {
+            match hub
+                .permissions()
+                .delete(&file_id, &perm_id)
+                .add_scope(Scope::Full)
+                .doit()
+                .await
+            {
+                Ok(_) => {
+                    if let Ok((_, plist)) = hub
+                        .permissions()
+                        .list(&file_id)
+                        .add_scope(Scope::Full)
+                        .param("fields", "permissions(id,type,role,emailAddress)")
+                        .doit()
+                        .await
+                    {
+                        let entries = plist
+                            .permissions
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| PermEntry {
+                                id: p.id.unwrap_or_default(),
+                                perm_type: p.type_.unwrap_or_default(),
+                                role: p.role.unwrap_or_default(),
+                                email: p.email_address,
+                            })
+                            .collect();
+                        let _ = tx.send(BgMessage::PermissionsLoaded(entries));
+                    }
+                    let _ = tx.send(BgMessage::ActionDone("Akses dicabut".to_string(), false));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal mencabut akses: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn sync_local_folder(&mut self, local_dir: PathBuf, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let target_folder_id = self.current_folder_id();
+        let target_name = self
+            .breadcrumbs
+            .last()
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "My Drive".to_string());
+
+        let local_files: Vec<PathBuf> = std::fs::read_dir(&local_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+
+        let total_bytes = count_total_bytes(&local_files);
+        let progress = Arc::new(TransferProgress::new(total_bytes));
+        self.progress = Some(progress.clone());
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = format!("Memeriksa perubahan untuk backup ke {target_name}...");
+
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let remote = match fetch_files(
+                &hub,
+                ViewTab::MyDrive,
+                Some(&target_folder_id),
+                None,
+                "name",
+                None,
+            )
+            .await
+            {
+                Ok((items, _)) => items,
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal membaca folder Drive: {e}")));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let mut existing: HashMap<String, Option<i64>> = HashMap::new();
+            for r in remote {
+                if !r.is_folder {
+                    existing.insert(r.name, r.size_bytes);
+                }
+            }
+
+            let mut uploaded = 0usize;
+            let mut skipped = 0usize;
+            for path in &local_files {
+                if progress.is_cancelled() {
+                    let _ = tx.send(BgMessage::Error("Sync dibatalkan".to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let local_size = std::fs::metadata(path).map(|m| m.len() as i64).ok();
+                if existing.get(&fname).copied().flatten() == local_size && local_size.is_some() {
+                    skipped += 1;
+                    if let Some(sz) = local_size {
+                        progress.done.fetch_add(sz.max(0) as u64, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                match do_upload_resumable(&hub, path, &target_folder_id, progress.clone(), ctx.clone())
+                    .await
+                {
+                    Ok(_) => uploaded += 1,
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::Error(format!("Gagal sync {fname}: {e}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx.send(BgMessage::ActionDone(
+                format!("Sync selesai: {uploaded} diupload, {skipped} sudah sama"),
+                true,
+            ));
+            ctx.request_repaint();
+        });
+    }
+
     fn restore_item(&mut self, item: DriveItem, ctx: egui::Context) {
         let Some(hub) = self.hub.clone() else {
             return;
@@ -867,6 +1246,9 @@ impl eframe::App for GDriveApp {
                 BgMessage::FoldersForMove(folders) => {
                     self.move_folders = folders;
                 }
+                BgMessage::PermissionsLoaded(perms) => {
+                    self.share_perms = perms;
+                }
                 BgMessage::PreviewLoaded {
                     item_name,
                     bytes,
@@ -1009,6 +1391,13 @@ impl eframe::App for GDriveApp {
 
                         if self.tab == ViewTab::MyDrive {
                             if ui
+                                .add_enabled(can_act, egui::Button::new("Sync Folder"))
+                                .clicked()
+                            {
+                                self.show_sync_modal = true;
+                            }
+
+                            if ui
                                 .add_enabled(can_act, egui::Button::new("+ Folder"))
                                 .clicked()
                             {
@@ -1044,7 +1433,12 @@ impl eframe::App for GDriveApp {
 
                 // View Tabs + Breadcrumbs + Bulk Actions + Sort
                 ui.horizontal(|ui| {
-                    for tab_opt in [ViewTab::MyDrive, ViewTab::Shared, ViewTab::Trash] {
+                    for tab_opt in [
+                        ViewTab::MyDrive,
+                        ViewTab::Starred,
+                        ViewTab::Shared,
+                        ViewTab::Trash,
+                    ] {
                         let selected = self.tab == tab_opt;
                         if ui.selectable_label(selected, tab_opt.label()).clicked()
                             && !selected
@@ -1099,6 +1493,12 @@ impl eframe::App for GDriveApp {
                         {
                             self.sort_mode = self.sort_mode.next();
                             self.refresh_current(ctx.clone(), None);
+                        }
+                        if ui
+                            .button(self.type_filter.label())
+                            .clicked()
+                        {
+                            self.type_filter = self.type_filter.next();
                         }
 
                         if !self.selected_ids.is_empty() {
@@ -1160,11 +1560,18 @@ impl eframe::App for GDriveApp {
             .show(ui, |ui| {
                 if let Some(prog) = &self.progress {
                     if let Some(frac) = prog.fraction() {
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(prog.summary())
-                                .desired_height(14.0),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(prog.summary())
+                                    .desired_width(ui.available_width() - 70.0)
+                                    .desired_height(14.0),
+                            );
+                            if ui.small_button("Batal").clicked() {
+                                prog.cancel();
+                                self.status_text = "Membatalkan transfer...".to_string();
+                            }
+                        });
                         ui.add_space(4.0);
                     }
                 }
@@ -1354,6 +1761,8 @@ impl eframe::App for GDriveApp {
                 let mut preview_req: Option<DriveItem> = None;
                 let mut rename_req: Option<DriveItem> = None;
                 let mut move_req: Option<DriveItem> = None;
+                let mut share_req: Option<DriveItem> = None;
+                let mut star_req: Option<DriveItem> = None;
                 let mut restore_req: Option<DriveItem> = None;
                 let mut delete_req: Option<DriveItem> = None;
                 let mut copied_link: Option<String> = None;
@@ -1362,7 +1771,7 @@ impl eframe::App for GDriveApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for item in &self.items {
+                        for item in self.items.iter().filter(|i| self.type_filter.matches(i)) {
                             let row_resp = egui::Frame::new()
                                 .fill(pal.card)
                                 .corner_radius(8.0)
@@ -1451,6 +1860,21 @@ impl eframe::App for GDriveApp {
                                                 .fill(pal.danger_bg);
                                                 if ui.add_enabled(can_act, del_btn).clicked() {
                                                     delete_req = Some(item.clone());
+                                                }
+
+                                                if ui
+                                                    .add_enabled(can_act, egui::Button::new("Bagikan"))
+                                                    .clicked()
+                                                {
+                                                    share_req = Some(item.clone());
+                                                }
+
+                                                let star_txt = if item.starred { "★" } else { "☆" };
+                                                if ui
+                                                    .add_enabled(can_act, egui::Button::new(star_txt))
+                                                    .clicked()
+                                                {
+                                                    star_req = Some(item.clone());
                                                 }
 
                                                 if ui
@@ -1562,6 +1986,12 @@ impl eframe::App for GDriveApp {
                 if let Some(item) = move_req {
                     self.open_move_modal(item, ctx.clone());
                 }
+                if let Some(item) = share_req {
+                    self.open_share_modal(item, ctx.clone());
+                }
+                if let Some(item) = star_req {
+                    self.toggle_star(item, ctx.clone());
+                }
                 if let Some(item) = restore_req {
                     self.restore_item(item, ctx.clone());
                 }
@@ -1577,6 +2007,164 @@ impl eframe::App for GDriveApp {
                     self.refresh_current(ctx.clone(), token);
                 }
             });
+
+        // Modal: Share / Permissions
+        if let Some(item) = self.share_target.clone() {
+            let mut close_share = false;
+            let mut make_public = false;
+            let mut add_email: Option<(String, String)> = None;
+            let mut revoke_id: Option<String> = None;
+
+            egui::Window::new(format!("Bagikan \"{}\"", item.name))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Aktifkan Link Publik (Viewer)"))
+                            .clicked()
+                        {
+                            make_public = true;
+                        }
+                        if let Some(link) = &item.web_view_link {
+                            if ui.button("Salin Link").clicked() {
+                                ctx.copy_text(link.clone());
+                                self.status_text = "Link disalin ke clipboard".to_string();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Undang via Email:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.share_email)
+                                .hint_text("nama@gmail.com")
+                                .desired_width(180.0),
+                        );
+                        let role_txt = if self.share_role == "writer" {
+                            "Editor"
+                        } else {
+                            "Viewer"
+                        };
+                        if ui.button(role_txt).clicked() {
+                            self.share_role = if self.share_role == "writer" {
+                                "reader".to_string()
+                            } else {
+                                "writer".to_string()
+                            };
+                        }
+                        let email_trim = self.share_email.trim().to_string();
+                        if ui
+                            .add_enabled(!self.busy && !email_trim.is_empty(), egui::Button::new("Undang"))
+                            .clicked()
+                        {
+                            add_email = Some((email_trim, self.share_role.clone()));
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Izin saat ini:");
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for p in &self.share_perms {
+                            ui.horizontal(|ui| {
+                                let who = match (&p.email, p.perm_type.as_str()) {
+                                    (Some(e), _) => e.clone(),
+                                    (None, "anyone") => "Siapa saja dengan link".to_string(),
+                                    _ => p.perm_type.clone(),
+                                };
+                                ui.label(format!("{who} ({})", p.role));
+                                if p.role != "owner"
+                                    && ui.add_enabled(!self.busy, egui::Button::new("Cabut").small()).clicked()
+                                {
+                                    revoke_id = Some(p.id.clone());
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Tutup").clicked() {
+                        close_share = true;
+                    }
+                });
+
+            if close_share {
+                self.share_target = None;
+            } else if make_public {
+                self.add_share_permission(
+                    item.id,
+                    "anyone".to_string(),
+                    "reader".to_string(),
+                    None,
+                    ctx.clone(),
+                );
+            } else if let Some((email, role)) = add_email {
+                self.share_email.clear();
+                self.add_share_permission(
+                    item.id,
+                    "user".to_string(),
+                    role,
+                    Some(email),
+                    ctx.clone(),
+                );
+            } else if let Some(pid) = revoke_id {
+                self.remove_share_permission(item.id, pid, ctx.clone());
+            }
+        }
+
+        // Modal: Sync / Backup Folder Lokal
+        if self.show_sync_modal {
+            let mut start_sync = false;
+            let mut close_sync = false;
+            let dest_name = self
+                .breadcrumbs
+                .last()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("My Drive");
+
+            egui::Window::new("Backup / Sync Folder Lokal")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(format!("Tujuan di Google Drive: {dest_name}"));
+                    ui.add_space(6.0);
+                    let dir_label = self
+                        .sync_local_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(Belum dipilih)".to_string());
+                    ui.label(format!("Folder lokal: {dir_label}"));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Pilih Folder Lokal...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.sync_local_dir = Some(dir);
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                self.sync_local_dir.is_some() && !self.busy,
+                                egui::Button::new("Mulai Backup Sekarang"),
+                            )
+                            .clicked()
+                        {
+                            start_sync = true;
+                        }
+                        if ui.button("Tutup").clicked() {
+                            close_sync = true;
+                        }
+                    });
+                });
+
+            if close_sync {
+                self.show_sync_modal = false;
+            } else if start_sync {
+                if let Some(dir) = self.sync_local_dir.clone() {
+                    self.show_sync_modal = false;
+                    self.sync_local_folder(dir, ctx.clone());
+                }
+            }
+        }
 
         // Modal: Buat Folder Baru
         if self.show_new_folder {
@@ -2157,6 +2745,11 @@ async fn fetch_files(
             format!("name contains '{}' and trashed = true", s.replace('\'', "\\'"))
         }
         (ViewTab::Trash, None, _) => "trashed = true".to_string(),
+        (ViewTab::Starred, Some(s), _) => format!(
+            "starred = true and name contains '{}' and trashed = false",
+            s.replace('\'', "\\'")
+        ),
+        (ViewTab::Starred, None, _) => "starred = true and trashed = false".to_string(),
         (ViewTab::Shared, Some(s), _) => format!(
             "sharedWithMe = true and name contains '{}' and trashed = false",
             s.replace('\'', "\\'")
@@ -2180,7 +2773,7 @@ async fn fetch_files(
         .page_size(50)
         .param(
             "fields",
-            "nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink, parents)",
+            "nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink, parents, starred)",
         );
 
     if let Some(tok) = page_token {
@@ -2202,6 +2795,7 @@ async fn fetch_files(
             name: f.name.unwrap_or_else(|| "(tanpa nama)".to_string()),
             mime_type,
             is_folder,
+            starred: f.starred.unwrap_or(false),
             size_bytes: f.size,
             modified_str,
             web_view_link: f.web_view_link,
@@ -2375,6 +2969,11 @@ async fn do_download_streaming(
     let mut out_file = io::BufWriter::new(std::fs::File::create(&out_path)?);
     let mut body = response.into_body();
     while let Some(frame_res) = body.frame().await {
+        if progress.is_cancelled() {
+            drop(out_file);
+            let _ = std::fs::remove_file(&out_path);
+            return Err("Transfer dibatalkan".into());
+        }
         let frame = frame_res?;
         if let Some(chunk) = frame.data_ref() {
             out_file.write_all(chunk)?;
