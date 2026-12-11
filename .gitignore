@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Sensitive OAuth credentials & cached tokens (NEVER commit!)
+client_secret.json
+client_secret_*.json
+tokencache.json
+
+# Windows shortcuts
+*.lnk

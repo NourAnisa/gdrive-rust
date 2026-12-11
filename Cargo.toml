@@ -1,0 +1,19 @@
+[package]
+name = "gdrive-rust"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native desktop GUI client for Google Drive built with Rust and egui"
+license = "MIT"
+
+[dependencies]
+eframe = "0.38.0"
+google-drive3 = "7"
+http-body-util = "0.1.5"
+rfd = "0.18.0"
+tokio = { version = "1.54.1", features = ["full"] }
+yup-oauth2 = "12"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
