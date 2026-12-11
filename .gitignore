@@ -7,5 +7,6 @@ client_secret.json
 client_secret_*.json
 tokencache.json
 
-# Windows shortcuts
+# Windows shortcuts & local built binary
 *.lnk
+gdrive-rust.exe

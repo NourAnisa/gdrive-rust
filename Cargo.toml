@@ -6,7 +6,7 @@ description = "Lightweight native desktop GUI client for Google Drive built with
 license = "MIT"
 
 [dependencies]
-eframe = "0.38.0"
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
 google-drive3 = "7"
 http-body-util = "0.1.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
@@ -15,6 +15,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 yup-oauth2 = "12"
 
 [profile.release]
+opt-level = "s"
 strip = true
 lto = "thin"
 codegen-units = 1
