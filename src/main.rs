@@ -172,7 +172,7 @@ struct SyncProfile {
     drive_folder_name: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct AppSettings {
     sync_local_dir: Option<String>,
     download_dir: Option<String>,
@@ -180,6 +180,30 @@ struct AppSettings {
     auto_sync_minutes: u64,
     #[serde(default)]
     sync_profiles: Vec<SyncProfile>,
+    #[serde(default = "default_true")]
+    dark_mode: bool,
+    #[serde(default)]
+    view_grid: bool,
+    #[serde(default)]
+    sort_mode: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            sync_local_dir: None,
+            download_dir: None,
+            auto_sync_minutes: 0,
+            sync_profiles: Vec::new(),
+            dark_mode: true,
+            view_grid: false,
+            sort_mode: "name".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,13 +418,19 @@ struct GDriveApp {
 
 impl GDriveApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_theme(&cc.egui_ctx, true);
-
         let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
         let (tx, rx) = mpsc::channel();
         let registry = load_or_migrate_registry();
         let settings = load_settings();
         let saved_sync_dir = settings.sync_local_dir.as_deref().map(PathBuf::from);
+        let dark_mode = settings.dark_mode;
+        let view_grid = settings.view_grid;
+        let sort_mode = match settings.sort_mode.as_str() {
+            "newest" => SortMode::Newest,
+            "size" => SortMode::Size,
+            _ => SortMode::Name,
+        };
+        apply_theme(&cc.egui_ctx, dark_mode);
 
         let mut app = Self {
             rt,
@@ -416,10 +446,10 @@ impl GDriveApp {
             search_query: String::new(),
             search_in_folder_only: false,
             search_time_filter: SearchTimeFilter::Anytime,
-            sort_mode: SortMode::Name,
+            sort_mode,
             type_filter: TypeFilter::All,
-            view_grid: false,
-            dark_mode: true,
+            view_grid,
+            dark_mode,
             busy: true,
             auth_url: None,
             progress: None,
@@ -2210,12 +2240,16 @@ impl eframe::App for GDriveApp {
                         let theme_label = if self.dark_mode { "Terang" } else { "Gelap" };
                         if ui.button(theme_label).clicked() {
                             self.dark_mode = !self.dark_mode;
+                            self.settings.dark_mode = self.dark_mode;
+                            save_settings(&self.settings);
                             apply_theme(&ctx, self.dark_mode);
                         }
 
                         let view_label = if self.view_grid { "List" } else { "Grid" };
                         if ui.button(view_label).clicked() {
                             self.view_grid = !self.view_grid;
+                            self.settings.view_grid = self.view_grid;
+                            save_settings(&self.settings);
                         }
 
                         let can_act = self.hub.is_some() && !self.busy;
@@ -2291,6 +2325,13 @@ impl eframe::App for GDriveApp {
                             .clicked()
                         {
                             self.sort_mode = self.sort_mode.next();
+                            self.settings.sort_mode = match self.sort_mode {
+                                SortMode::Name => "name",
+                                SortMode::Newest => "newest",
+                                SortMode::Size => "size",
+                            }
+                            .to_string();
+                            save_settings(&self.settings);
                             self.refresh_current(ctx.clone(), None);
                         }
                         if ui
