@@ -31,6 +31,7 @@ struct DriveItem {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     MyDrive,
+    SharedDrives,
     Starred,
     Shared,
     Trash,
@@ -40,11 +41,20 @@ impl ViewTab {
     fn label(self) -> &'static str {
         match self {
             ViewTab::MyDrive => "My Drive",
+            ViewTab::SharedDrives => "Drive Bersama",
             ViewTab::Starred => "Berbintang",
             ViewTab::Shared => "Dibagikan",
             ViewTab::Trash => "Sampah",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct RevisionEntry {
+    id: String,
+    modified_str: String,
+    size_bytes: Option<i64>,
+    author: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,6 +168,8 @@ struct AccountRegistry {
 struct AppSettings {
     sync_local_dir: Option<String>,
     download_dir: Option<String>,
+    #[serde(default)]
+    auto_sync_minutes: u64,
 }
 
 struct QuotaInfo {
@@ -270,6 +282,7 @@ enum BgMessage {
     },
     FoldersForMove(Vec<DriveItem>),
     PermissionsLoaded(Vec<PermEntry>),
+    RevisionsLoaded(Vec<RevisionEntry>),
     AuthUrl(String),
     PreviewLoaded {
         item_name: String,
@@ -321,6 +334,9 @@ struct GDriveApp {
     share_role: String,
     sync_local_dir: Option<PathBuf>,
     show_sync_modal: bool,
+    last_sync_at: Option<std::time::Instant>,
+    detail_target: Option<DriveItem>,
+    detail_revisions: Vec<RevisionEntry>,
     confirm_empty_trash: bool,
     last_download_dir: Option<PathBuf>,
     focus_search: bool,
@@ -373,6 +389,9 @@ impl GDriveApp {
             share_role: "reader".to_string(),
             sync_local_dir: saved_sync_dir,
             show_sync_modal: false,
+            last_sync_at: None,
+            detail_target: None,
+            detail_revisions: Vec::new(),
             confirm_empty_trash: false,
             last_download_dir: None,
             focus_search: false,
@@ -541,7 +560,26 @@ impl GDriveApp {
             } else {
                 Some(search.as_str())
             };
-            let folder_opt = if tab == ViewTab::MyDrive && search_opt.is_none() {
+            if tab == ViewTab::SharedDrives && folder_id == "drives_root" && search_opt.is_none() {
+                match fetch_shared_drives(&hub).await {
+                    Ok((items, next_page_token)) => {
+                        let _ = tx.send(BgMessage::FilesLoaded {
+                            items,
+                            next_page_token,
+                            append,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgMessage::Error(format!("Gagal memuat Drive Bersama: {e}")));
+                    }
+                }
+                ctx.request_repaint();
+                return;
+            }
+
+            let folder_opt = if (tab == ViewTab::MyDrive || tab == ViewTab::SharedDrives)
+                && search_opt.is_none()
+            {
                 Some(folder_id.as_str())
             } else {
                 None
@@ -1074,6 +1112,7 @@ impl GDriveApp {
         };
         self.settings.sync_local_dir = Some(local_dir.display().to_string());
         save_settings(&self.settings);
+        self.last_sync_at = Some(std::time::Instant::now());
 
         let target_folder_id = self.current_folder_id();
         let target_name = self
@@ -1220,6 +1259,58 @@ impl GDriveApp {
                 true,
             ));
             ctx.request_repaint();
+        });
+    }
+
+    fn open_detail_modal(&mut self, item: DriveItem, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let file_id = item.id.clone();
+        let is_folder = item.is_folder;
+        self.detail_target = Some(item);
+        self.detail_revisions.clear();
+        if is_folder {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok((_, rev_list)) = hub
+                .revisions()
+                .list(&file_id)
+                .add_scope(Scope::Full)
+                .param(
+                    "fields",
+                    "revisions(id,modifiedTime,size,lastModifyingUser(displayName,emailAddress))",
+                )
+                .doit()
+                .await
+            {
+                let entries = rev_list
+                    .revisions
+                    .unwrap_or_default()
+                    .into_iter()
+                    .rev()
+                    .map(|r| {
+                        let author = r
+                            .last_modifying_user
+                            .and_then(|u| u.email_address.or(u.display_name))
+                            .unwrap_or_else(|| "-".to_string());
+                        let modified_str = r
+                            .modified_time
+                            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        RevisionEntry {
+                            id: r.id.unwrap_or_default(),
+                            modified_str,
+                            size_bytes: r.size,
+                            author,
+                        }
+                    })
+                    .collect();
+                let _ = tx.send(BgMessage::RevisionsLoaded(entries));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1399,6 +1490,9 @@ impl eframe::App for GDriveApp {
                 BgMessage::PermissionsLoaded(perms) => {
                     self.share_perms = perms;
                 }
+                BgMessage::RevisionsLoaded(revs) => {
+                    self.detail_revisions = revs;
+                }
                 BgMessage::PreviewLoaded {
                     item_name,
                     bytes,
@@ -1480,7 +1574,24 @@ impl eframe::App for GDriveApp {
             self.rename_target = None;
             self.move_target = None;
             self.share_target = None;
+            self.detail_target = None;
             self.confirm_delete = None;
+        }
+
+        // Auto-Sync interval timer
+        if self.settings.auto_sync_minutes > 0 && !self.busy && self.hub.is_some() {
+            if let Some(dir) = self.sync_local_dir.clone() {
+                let interval = std::time::Duration::from_secs(self.settings.auto_sync_minutes * 60);
+                let due = match self.last_sync_at {
+                    Some(t) => t.elapsed() >= interval,
+                    None => false,
+                };
+                if due {
+                    self.sync_local_folder(dir, ctx.clone());
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(30));
+                }
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
             && !self.busy
@@ -1633,6 +1744,7 @@ impl eframe::App for GDriveApp {
                 ui.horizontal(|ui| {
                     for tab_opt in [
                         ViewTab::MyDrive,
+                        ViewTab::SharedDrives,
                         ViewTab::Starred,
                         ViewTab::Shared,
                         ViewTab::Trash,
@@ -1643,15 +1755,18 @@ impl eframe::App for GDriveApp {
                             && !self.busy
                         {
                             self.tab = tab_opt;
-                            self.breadcrumbs =
-                                vec![("root".to_string(), "My Drive".to_string())];
+                            self.breadcrumbs = if tab_opt == ViewTab::SharedDrives {
+                                vec![("drives_root".to_string(), "Drive Bersama".to_string())]
+                            } else {
+                                vec![("root".to_string(), "My Drive".to_string())]
+                            };
                             self.search_query.clear();
                             self.preview = None;
                             self.refresh_current(ctx.clone(), None);
                         }
                     }
 
-                    if self.tab == ViewTab::MyDrive {
+                    if self.tab == ViewTab::MyDrive || self.tab == ViewTab::SharedDrives {
                         ui.separator();
                         if self.breadcrumbs.len() > 1 {
                             if ui.small_button("← Kembali").clicked() && !self.busy {
@@ -1979,6 +2094,7 @@ impl eframe::App for GDriveApp {
                 let mut preview_req: Option<DriveItem> = None;
                 let mut rename_req: Option<DriveItem> = None;
                 let mut move_req: Option<DriveItem> = None;
+                let mut detail_req: Option<DriveItem> = None;
                 let mut share_req: Option<DriveItem> = None;
                 let mut star_req: Option<DriveItem> = None;
                 let mut restore_req: Option<DriveItem> = None;
@@ -2072,6 +2188,10 @@ impl eframe::App for GDriveApp {
                                                 }
 
                                                 ui.menu_button("⋮", |ui| {
+                                                    if ui.add_enabled(can_act, egui::Button::new("Detail & Versi")).clicked() {
+                                                        detail_req = Some(item.clone());
+                                                        ui.close();
+                                                    }
                                                     if ui.add_enabled(can_act, egui::Button::new("Bagikan")).clicked() {
                                                         share_req = Some(item.clone());
                                                         ui.close();
@@ -2167,6 +2287,10 @@ impl eframe::App for GDriveApp {
                                         download_req = Some(item.clone());
                                         ui.close();
                                     }
+                                    if ui.add_enabled(can_act, egui::Button::new("Detail & Versi")).clicked() {
+                                        detail_req = Some(item.clone());
+                                        ui.close();
+                                    }
                                     if ui.add_enabled(can_act, egui::Button::new("Bagikan")).clicked() {
                                         share_req = Some(item.clone());
                                         ui.close();
@@ -2202,7 +2326,7 @@ impl eframe::App for GDriveApp {
                             }
 
                             if item.is_folder
-                                && self.tab == ViewTab::MyDrive
+                                && (self.tab == ViewTab::MyDrive || self.tab == ViewTab::SharedDrives)
                                 && row_resp.interact(egui::Sense::click()).double_clicked()
                                 && !self.busy
                             {
@@ -2250,6 +2374,9 @@ impl eframe::App for GDriveApp {
                 }
                 if let Some(item) = move_req {
                     self.open_move_modal(item, ctx.clone());
+                }
+                if let Some(item) = detail_req {
+                    self.open_detail_modal(item, ctx.clone());
                 }
                 if let Some(item) = share_req {
                     self.open_share_modal(item, ctx.clone());
@@ -2399,6 +2526,22 @@ impl eframe::App for GDriveApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "(Belum dipilih)".to_string());
                     ui.label(format!("Folder lokal: {dir_label}"));
+                    ui.add_space(4.0);
+                    let auto_label = match self.settings.auto_sync_minutes {
+                        0 => "Auto-Sync: Nonaktif",
+                        5 => "Auto-Sync: Tiap 5 menit",
+                        15 => "Auto-Sync: Tiap 15 menit",
+                        _ => "Auto-Sync: Tiap 30 menit",
+                    };
+                    if ui.button(auto_label).clicked() {
+                        self.settings.auto_sync_minutes = match self.settings.auto_sync_minutes {
+                            0 => 5,
+                            5 => 15,
+                            15 => 30,
+                            _ => 0,
+                        };
+                        save_settings(&self.settings);
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Pilih Folder Lokal...").clicked() {
@@ -2623,6 +2766,55 @@ impl eframe::App for GDriveApp {
             } else if add_new {
                 self.show_accounts_modal = false;
                 self.add_new_account(ctx.clone());
+            }
+        }
+
+        // Modal: Detail & Riwayat Versi
+        if let Some(item) = self.detail_target.clone() {
+            let mut close_det = false;
+            egui::Window::new(format!("Detail: {}", item.name))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.label(format!("ID: {}", item.id));
+                    ui.label(format!("Tipe: {}", item.mime_type));
+                    ui.label(format!("Ukuran: {}", format_size(item.size_bytes)));
+                    ui.label(format!("Diubah: {}", item.modified_str));
+                    if ui.small_button("Salin ID").clicked() {
+                        ctx.copy_text(item.id.clone());
+                        self.status_text = "ID disalin ke clipboard".to_string();
+                    }
+                    if !item.is_folder {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Riwayat Versi:")
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            if self.detail_revisions.is_empty() {
+                                ui.label("Memuat / tidak ada riwayat versi.");
+                            } else {
+                                for r in &self.detail_revisions {
+                                    ui.label(format!(
+                                        "v{} • {} • {} • {}",
+                                        r.id,
+                                        r.modified_str,
+                                        format_size(r.size_bytes),
+                                        r.author
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Tutup").clicked() {
+                        close_det = true;
+                    }
+                });
+            if close_det {
+                self.detail_target = None;
             }
         }
 
@@ -3093,6 +3285,27 @@ async fn fetch_quota(hub: &Hub) -> Result<QuotaInfo, Box<dyn std::error::Error +
     })
 }
 
+async fn fetch_shared_drives(
+    hub: &Hub,
+) -> Result<(Vec<DriveItem>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
+    let (_, dlist) = hub.drives().list().page_size(50).add_scope(Scope::Full).doit().await?;
+    let mut items = Vec::new();
+    for d in dlist.drives.unwrap_or_default() {
+        items.push(DriveItem {
+            id: d.id.unwrap_or_default(),
+            name: d.name.unwrap_or_else(|| "Drive Bersama".to_string()),
+            mime_type: "application/vnd.google-apps.folder".to_string(),
+            is_folder: true,
+            starred: false,
+            size_bytes: None,
+            modified_str: "Drive Bersama".to_string(),
+            web_view_link: None,
+            parents: Vec::new(),
+        });
+    }
+    Ok((items, dlist.next_page_token))
+}
+
 async fn fetch_files(
     hub: &Hub,
     tab: ViewTab,
@@ -3116,19 +3329,21 @@ async fn fetch_files(
             s.replace('\'', "\\'")
         ),
         (ViewTab::Shared, None, _) => "sharedWithMe = true and trashed = false".to_string(),
-        (ViewTab::MyDrive, Some(s), _) => {
+        (ViewTab::MyDrive | ViewTab::SharedDrives, Some(s), _) => {
             format!("name contains '{}' and trashed = false", s.replace('\'', "\\'"))
         }
-        (ViewTab::MyDrive, None, Some(fid)) => {
+        (ViewTab::MyDrive | ViewTab::SharedDrives, None, Some(fid)) => {
             format!("'{fid}' in parents and trashed = false")
         }
-        (ViewTab::MyDrive, None, None) => "trashed = false".to_string(),
+        (ViewTab::MyDrive | ViewTab::SharedDrives, None, None) => "trashed = false".to_string(),
     };
 
     let mut req = hub
         .files()
         .list()
         .add_scope(Scope::Full)
+        .supports_all_drives(true)
+        .include_items_from_all_drives(true)
         .q(&q)
         .order_by(order_by)
         .page_size(50)

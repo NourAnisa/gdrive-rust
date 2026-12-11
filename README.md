@@ -1,16 +1,27 @@
 # Google Drive Desktop (Rust)
 
-Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe`](https://github.com/emilk/egui), and [`google-drive3`](https://crates.io/crates/google-drive3).
+Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe`](https://github.com/emilk/egui) (`glow` OpenGL backend), and [`google-drive3`](https://crates.io/crates/google-drive3).
 
 ## Features
 
-- **Native & Lightweight:** No Electron/Chromium overhead; zero background CPU/RAM usage when closed.
-- **Browse, Search & Sort:** Navigate folders with breadcrumbs, double-click to open folders, search by name, sort by Name / Newest / Size, and paginate with "Muat lebih banyak".
-- **Multi-File Upload & Progress:** Resumable upload with live progress bar via native multi-file picker or **drag & drop**.
-- **Streaming Download & Auto-Export:** Stream downloads straight to `Downloads` with live progress bar (auto-exports Google Docs → `.pdf`, Sheets → `.xlsx`, Slides → `.pptx`) and collision-safe filenames.
-- **File Management:** Create folders, rename items, copy Drive links to clipboard, and move to Trash or delete permanently.
-- **Dark / Light Theme:** Switch between Dark and Light modes anytime.
-- **Windows App Icon:** Embedded multi-resolution `.ico` in the compiled `.exe`.
+- **Native & Lightweight:** ~9 MB single binary, no Electron/Chromium overhead, zero background CPU/RAM usage when closed.
+- **Multi-Account Manager:** Save multiple Google accounts and switch between them in one click.
+- **Full Drive Navigation:** Browse **My Drive**, **Drive Bersama (Shared Drives)**, **Berbintang (Starred)**, **Dibagikan (Shared with Me)**, and **Sampah (Trash)** with breadcrumbs, sorting, type filters, and pagination.
+- **Upload, Download & Folder Sync:**
+  - Multi-file & recursive folder upload (file picker or drag & drop) via resumable upload.
+  - Streaming file & recursive folder download (auto-exports Google Docs → `.pdf`, Sheets → `.xlsx`, Slides → `.pptx`) with live progress bar and **Cancel** button.
+  - **Recursive Folder Sync / Backup** with configurable **Auto-Sync** interval (5 / 15 / 30 min) and in-place file updates (`files().update`) to avoid duplicates.
+- **File Management & Preview:**
+  - Quick side-panel preview for images (`PNG`, `JPG`, `WEBP`, `GIF`) and text/code files.
+  - Right-click & `⋮` menu for **Detail & Revisions**, **Share / Permissions** (public link & email invites), **Copy Link**, **Rename**, **Move**, **Trash / Restore**, and **Empty Trash**.
+  - Custom default download folder in **Pengaturan** and **Dark / Light** theme toggle.
+
+## Keyboard Shortcuts
+
+- `F5` — Refresh current folder
+- `Ctrl + F` — Focus search bar
+- `Delete` — Delete selected items
+- `Esc` — Close open modals or preview panel
 
 ## Prerequisites
 
@@ -32,11 +43,11 @@ Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe
    ```bash
    cargo run --release
    ```
-   On first launch, a Google OAuth login URL will appear. After granting access, your token is cached locally in `tokencache.json`.
+   On first launch, your browser opens automatically to complete Google OAuth login. Tokens are stored locally in `accounts/`.
 
 ## Security Notice
 
-Never commit `client_secret.json` or `tokencache.json` to version control. Both are excluded in `.gitignore`.
+Never commit `client_secret.json`, `tokencache.json`, or `accounts/` to version control. All are excluded in `.gitignore`.
 
 ## License
 
