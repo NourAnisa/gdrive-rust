@@ -2,6 +2,8 @@
 
 Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe`](https://github.com/emilk/egui) (`glow` OpenGL backend), and [`google-drive3`](https://crates.io/crates/google-drive3).
 
+![Google Drive Desktop](assets/preview.png)
+
 ## Features
 
 - **Native & Lightweight:** ~9 MB single binary, no Electron/Chromium overhead, zero background CPU/RAM usage when closed.

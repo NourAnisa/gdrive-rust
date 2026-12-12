@@ -4839,3 +4839,76 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(GDriveApp::new(cc)))),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(mime: &str, is_folder: bool) -> DriveItem {
+        DriveItem {
+            id: "1".to_string(),
+            name: "sample".to_string(),
+            mime_type: mime.to_string(),
+            is_folder,
+            starred: false,
+            size_bytes: Some(1024),
+            modified_str: "2026-01-01 00:00".to_string(),
+            web_view_link: None,
+            parents: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(None), "-");
+        assert_eq!(format_size(Some(512)), "512 B");
+        assert_eq!(format_size(Some(1536)), "1.5 KB");
+        assert_eq!(format_size(Some(2 * 1024 * 1024)), "2.0 MB");
+        assert_eq!(format_size(Some(3 * 1024 * 1024 * 1024)), "3.00 GB");
+    }
+
+    #[test]
+    fn test_type_filter_matches() {
+        let folder = sample_item("application/vnd.google-apps.folder", true);
+        let image = sample_item("image/png", false);
+        let doc = sample_item("application/vnd.google-apps.document", false);
+        let video = sample_item("video/mp4", false);
+
+        assert!(TypeFilter::All.matches(&folder));
+        assert!(TypeFilter::Folders.matches(&folder));
+        assert!(!TypeFilter::Folders.matches(&image));
+
+        assert!(TypeFilter::Images.matches(&image));
+        assert!(!TypeFilter::Images.matches(&doc));
+
+        assert!(TypeFilter::Docs.matches(&doc));
+        assert!(!TypeFilter::Docs.matches(&video));
+
+        assert!(TypeFilter::Videos.matches(&video));
+        assert!(!TypeFilter::Videos.matches(&folder));
+    }
+
+    #[test]
+    fn test_unique_download_path() {
+        let dir = std::env::temp_dir().join("gdrive_rust_unit_test_dl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = unique_download_path(&dir, "report.pdf");
+        assert_eq!(p1, dir.join("report.pdf"));
+
+        std::fs::write(&p1, b"test").unwrap();
+        let p2 = unique_download_path(&dir, "report.pdf");
+        assert_eq!(p2, dir.join("report (1).pdf"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rfc3339_days_ago_format() {
+        let ts = rfc3339_days_ago(7);
+        assert_eq!(ts.len(), 20);
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[10..11], "T");
+    }
+}
