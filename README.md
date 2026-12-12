@@ -51,6 +51,15 @@ Lightweight native desktop GUI client for Google Drive built with Rust, [`eframe
 
 Never commit `client_secret.json`, `tokencache.json`, or `accounts/` to version control. All are excluded in `.gitignore`.
 
+## Cross-Platform Support
+
+- **Windows, Linux, & macOS (Siap Jalan):**
+  - **Windows:** `cargo build --release`
+  - **Linux (Ubuntu/Debian):** Install `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev`, lalu `cargo build --release`
+  - **macOS (Apple Silicon / Intel):** `cargo build --release`
+- **Android & iPhone (iOS):**
+  - Mesin UI (`egui`/`eframe`) mendukung Android & iOS, tetapi build `.apk`/`.ipa` memerlukan **Android SDK/NDK** (`cargo-apk`/`android-activity`) dan **macOS + Xcode** (untuk iOS), serta adaptasi khusus mobile untuk file picker (`rfd` khusus desktop) dan OAuth redirect (`ASWebAuthenticationSession` / Android Custom Tabs).
+
 ## License
 
 [MIT](LICENSE)

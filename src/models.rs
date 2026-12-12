@@ -678,6 +678,25 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style_of(theme, style);
 }
 
+pub fn open_local_folder(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = dir;
+    }
+}
+
 pub fn format_size(size: Option<i64>) -> String {
     let Some(bytes) = size else {
         return "-".to_string();

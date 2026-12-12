@@ -674,8 +674,10 @@ impl GDriveApp {
                 return p;
             }
         }
-        let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(user_profile).join("Downloads")
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join("Downloads")
     }
 
     fn download_items(&mut self, items: Vec<DriveItem>, ctx: egui::Context) {
@@ -2487,7 +2489,7 @@ impl eframe::App for GDriveApp {
                     ui.label(egui::RichText::new(&self.status_text).size(12.5).color(color));
                     if let Some(dir) = &self.last_download_dir {
                         if ui.small_button("Buka Folder").clicked() {
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            open_local_folder(dir);
                         }
                     }
 
@@ -3751,7 +3753,7 @@ impl eframe::App for GDriveApp {
                                         ui.add(egui::Label::new(egui::RichText::new(&rec.summary).size(12.0)).truncate());
                                         if let Some(dir) = &rec.local_path {
                                             if ui.small_button("Folder").clicked() {
-                                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                                open_local_folder(dir);
                                             }
                                         }
                                         if rec.status == TransferStatus::Failed {
@@ -4083,7 +4085,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 660.0])
-            .with_min_inner_size([860.0, 520.0])
+            .with_min_inner_size([360.0, 520.0])
             .with_title("Google Drive Desktop"),
         ..Default::default()
     };
