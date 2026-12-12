@@ -186,10 +186,16 @@ struct AppSettings {
     view_grid: bool,
     #[serde(default)]
     sort_mode: String,
+    #[serde(default = "default_lang")]
+    language: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_lang() -> String {
+    "id".to_string()
 }
 
 impl Default for AppSettings {
@@ -202,6 +208,7 @@ impl Default for AppSettings {
             dark_mode: true,
             view_grid: false,
             sort_mode: "name".to_string(),
+            language: "id".to_string(),
         }
     }
 }
@@ -413,6 +420,7 @@ struct GDriveApp {
     confirm_empty_trash: bool,
     last_download_dir: Option<PathBuf>,
     focus_search: bool,
+    clipboard_cut: Vec<DriveItem>,
     confirm_delete: Option<DriveItem>,
 }
 
@@ -480,11 +488,67 @@ impl GDriveApp {
             confirm_empty_trash: false,
             last_download_dir: None,
             focus_search: false,
+            clipboard_cut: Vec::new(),
             confirm_delete: None,
         };
 
         app.connect_drive(cc.egui_ctx.clone());
         app
+    }
+
+    fn is_en(&self) -> bool {
+        self.settings.language == "en"
+    }
+
+    fn tr<'a>(&self, id: &'a str, en: &'a str) -> &'a str {
+        if self.is_en() { en } else { id }
+    }
+
+    fn paste_cut_items(&mut self, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        if self.clipboard_cut.is_empty() {
+            return;
+        }
+        let dest_id = self.current_folder_id();
+        let items = std::mem::take(&mut self.clipboard_cut);
+        let count = items.len();
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = format!(
+            "{} {count} item...",
+            self.tr("Memindahkan", "Moving")
+        );
+
+        self.rt.spawn(async move {
+            for item in &items {
+                if item.id == dest_id {
+                    continue;
+                }
+                let remove_parents = item.parents.join(",");
+                let mut req = hub
+                    .files()
+                    .update(File::default(), &item.id)
+                    .add_scope(Scope::Full)
+                    .supports_all_drives(true)
+                    .add_parents(&dest_id);
+                if !remove_parents.is_empty() {
+                    req = req.remove_parents(&remove_parents);
+                }
+                if let Err(e) = req.doit_without_upload().await {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal memindahkan: {e}")));
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            let _ = tx.send(BgMessage::ActionDone(
+                format!("{count} item dipindahkan"),
+                true,
+            ));
+            ctx.request_repaint();
+        });
     }
 
     fn push_log(&mut self, entry: &str) {
@@ -1949,6 +2013,30 @@ impl eframe::App for GDriveApp {
                 self.selected_ids.insert(item.id.clone());
             }
         }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::X))
+            && !self.selected_ids.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            self.clipboard_cut = self
+                .items
+                .iter()
+                .filter(|i| self.selected_ids.contains(&i.id))
+                .cloned()
+                .collect();
+            self.status_is_error = false;
+            self.status_text = format!(
+                "{} {} item (Ctrl+V / Tempel di folder tujuan)",
+                self.tr("Siap dipindah:", "Ready to move:"),
+                self.clipboard_cut.len()
+            );
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+            && !self.busy
+            && !self.clipboard_cut.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            self.paste_cut_items(ctx.clone());
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.preview = None;
             self.show_accounts_modal = false;
@@ -2220,14 +2308,14 @@ impl eframe::App for GDriveApp {
                     let enter_pressed = search_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                    if (ui.button("Cari").clicked() || enter_pressed) && !self.busy {
+                    if (ui.button(self.tr("Cari", "Search")).clicked() || enter_pressed) && !self.busy {
                         self.refresh_current(ctx.clone(), None);
                     }
                     let has_filter = !self.search_query.is_empty()
                         || self.type_filter != TypeFilter::All
                         || self.search_time_filter != SearchTimeFilter::Anytime
                         || self.search_in_folder_only;
-                    if has_filter && ui.button("Reset Filter").clicked() && !self.busy {
+                    if has_filter && ui.button(self.tr("Reset Filter", "Reset Filters")).clicked() && !self.busy {
                         self.search_query.clear();
                         self.type_filter = TypeFilter::All;
                         self.search_time_filter = SearchTimeFilter::Anytime;
@@ -2242,15 +2330,19 @@ impl eframe::App for GDriveApp {
                         } else {
                             raw_acc
                         };
-                        if ui.button(format!("Akun: {short_acc}")).clicked() {
+                        if ui.button(format!("{}: {short_acc}", self.tr("Akun", "Account"))).clicked() {
                             self.show_accounts_modal = true;
                         }
 
-                        if ui.button("Pengaturan").clicked() {
+                        if ui.button(self.tr("Pengaturan", "Settings")).clicked() {
                             self.show_settings_modal = true;
                         }
 
-                        let theme_label = if self.dark_mode { "Terang" } else { "Gelap" };
+                        let theme_label = if self.dark_mode {
+                            self.tr("Terang", "Light")
+                        } else {
+                            self.tr("Gelap", "Dark")
+                        };
                         if ui.button(theme_label).clicked() {
                             self.dark_mode = !self.dark_mode;
                             self.settings.dark_mode = self.dark_mode;
@@ -2307,6 +2399,33 @@ impl eframe::App for GDriveApp {
                             self.breadcrumbs.truncate(idx + 1);
                             self.search_query.clear();
                             self.refresh_current(ctx.clone(), None);
+                        }
+
+                        let fid = self.current_folder_id();
+                        if fid != "drives_root" {
+                            ui.add_space(6.0);
+                            if ui.small_button(self.tr("Drive Web", "Open in Web")).clicked() {
+                                let url = if fid == "root" {
+                                    "https://drive.google.com/drive/my-drive".to_string()
+                                } else {
+                                    format!("https://drive.google.com/drive/folders/{fid}")
+                                };
+                                ctx.open_url(egui::OpenUrl::new_tab(&url));
+                            }
+                        }
+
+                        if !self.clipboard_cut.is_empty() && !self.busy {
+                            ui.add_space(6.0);
+                            if ui
+                                .small_button(format!(
+                                    "{} ({})",
+                                    self.tr("Tempel di Sini", "Paste Here"),
+                                    self.clipboard_cut.len()
+                                ))
+                                .clicked()
+                            {
+                                self.paste_cut_items(ctx.clone());
+                            }
                         }
                     } else {
                         ui.label(
@@ -2956,6 +3075,11 @@ impl eframe::App for GDriveApp {
                                                         copy_req = Some(item.clone());
                                                         ui.close();
                                                     }
+                                                    if ui.add_enabled(can_act, egui::Button::new("Cut (Ctrl+X)")).clicked() {
+                                                        self.clipboard_cut = vec![item.clone()];
+                                                        self.status_text = format!("Siap dipindah: {}", item.name);
+                                                        ui.close();
+                                                    }
                                                     if ui.add_enabled(can_act, egui::Button::new("Pindah")).clicked() {
                                                         move_req = Some(item.clone());
                                                         ui.close();
@@ -3063,6 +3187,11 @@ impl eframe::App for GDriveApp {
                                         && ui.add_enabled(can_act, egui::Button::new("Buat Salinan")).clicked()
                                     {
                                         copy_req = Some(item.clone());
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(can_act, egui::Button::new("Cut (Ctrl+X)")).clicked() {
+                                        self.clipboard_cut = vec![item.clone()];
+                                        self.status_text = format!("Siap dipindah: {}", item.name);
                                         ui.close();
                                     }
                                     if ui.add_enabled(can_act, egui::Button::new("Pindah")).clicked() {
@@ -3736,8 +3865,21 @@ impl eframe::App for GDriveApp {
                         }
                     });
                     ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr("Bahasa Antarmuka:", "Interface Language:"));
+                        let lang_btn = if self.is_en() { "English" } else { "Indonesia" };
+                        if ui.button(lang_btn).clicked() {
+                            self.settings.language = if self.is_en() {
+                                "id".to_string()
+                            } else {
+                                "en".to_string()
+                            };
+                            save_settings(&self.settings);
+                        }
+                    });
+                    ui.separator();
                     ui.label(
-                        egui::RichText::new("Shortcut: F5 Refresh | Ctrl+F Cari | Ctrl+A Pilih Semua | Del Hapus | Esc Tutup")
+                        egui::RichText::new("Shortcut: F5 Refresh | Ctrl+F Cari | Ctrl+A Pilih Semua | Ctrl+X Cut | Ctrl+V Tempel | Del Hapus | Esc Tutup")
                             .size(12.0)
                             .color(pal.text_muted),
                     );
