@@ -38,13 +38,23 @@ enum ViewTab {
 }
 
 impl ViewTab {
-    fn label(self) -> &'static str {
-        match self {
-            ViewTab::MyDrive => "My Drive",
-            ViewTab::SharedDrives => "Drive Bersama",
-            ViewTab::Starred => "Berbintang",
-            ViewTab::Shared => "Dibagikan",
-            ViewTab::Trash => "Sampah",
+    fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                ViewTab::MyDrive => "My Drive",
+                ViewTab::SharedDrives => "Shared Drives",
+                ViewTab::Starred => "Starred",
+                ViewTab::Shared => "Shared with Me",
+                ViewTab::Trash => "Trash",
+            }
+        } else {
+            match self {
+                ViewTab::MyDrive => "My Drive",
+                ViewTab::SharedDrives => "Drive Bersama",
+                ViewTab::Starred => "Berbintang",
+                ViewTab::Shared => "Dibagikan",
+                ViewTab::Trash => "Sampah",
+            }
         }
     }
 }
@@ -67,13 +77,23 @@ enum TypeFilter {
 }
 
 impl TypeFilter {
-    fn label(self) -> &'static str {
-        match self {
-            TypeFilter::All => "Filter: Semua",
-            TypeFilter::Folders => "Filter: Folder",
-            TypeFilter::Images => "Filter: Gambar",
-            TypeFilter::Docs => "Filter: Dokumen",
-            TypeFilter::Videos => "Filter: Video",
+    fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                TypeFilter::All => "Type: All",
+                TypeFilter::Folders => "Type: Folders",
+                TypeFilter::Images => "Type: Images",
+                TypeFilter::Docs => "Type: Docs",
+                TypeFilter::Videos => "Type: Videos",
+            }
+        } else {
+            match self {
+                TypeFilter::All => "Filter: Semua",
+                TypeFilter::Folders => "Filter: Folder",
+                TypeFilter::Images => "Filter: Gambar",
+                TypeFilter::Docs => "Filter: Dokumen",
+                TypeFilter::Videos => "Filter: Video",
+            }
         }
     }
 
@@ -126,11 +146,19 @@ enum SortMode {
 }
 
 impl SortMode {
-    fn label(self) -> &'static str {
-        match self {
-            SortMode::Name => "Urut: Nama",
-            SortMode::Newest => "Urut: Terbaru",
-            SortMode::Size => "Urut: Ukuran",
+    fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                SortMode::Name => "Sort: Name",
+                SortMode::Newest => "Sort: Newest",
+                SortMode::Size => "Sort: Size",
+            }
+        } else {
+            match self {
+                SortMode::Name => "Urut: Nama",
+                SortMode::Newest => "Urut: Terbaru",
+                SortMode::Size => "Urut: Ukuran",
+            }
         }
     }
 
@@ -221,11 +249,19 @@ enum SearchTimeFilter {
 }
 
 impl SearchTimeFilter {
-    fn label(self) -> &'static str {
-        match self {
-            SearchTimeFilter::Anytime => "Waktu: Semua",
-            SearchTimeFilter::Last7Days => "Waktu: 7 Hari",
-            SearchTimeFilter::Last30Days => "Waktu: 30 Hari",
+    fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                SearchTimeFilter::Anytime => "Time: Any",
+                SearchTimeFilter::Last7Days => "Time: 7 Days",
+                SearchTimeFilter::Last30Days => "Time: 30 Days",
+            }
+        } else {
+            match self {
+                SearchTimeFilter::Anytime => "Waktu: Semua",
+                SearchTimeFilter::Last7Days => "Waktu: 7 Hari",
+                SearchTimeFilter::Last30Days => "Waktu: 30 Hari",
+            }
         }
     }
 
@@ -2205,7 +2241,7 @@ impl eframe::App for GDriveApp {
                 ] {
                     let selected = self.tab == tab_opt;
                     let btn = egui::Button::new(
-                        egui::RichText::new(tab_opt.label())
+                        egui::RichText::new(tab_opt.label_i18n(self.is_en()))
                             .size(13.5)
                             .strong()
                             .color(if selected {
@@ -2276,7 +2312,7 @@ impl eframe::App for GDriveApp {
                             .truncate(),
                         );
                         ui.label(
-                            egui::RichText::new("Penyimpanan")
+                            egui::RichText::new(self.tr("Penyimpanan", "Storage"))
                                 .size(12.0)
                                 .strong()
                                 .color(pal.text_primary),
@@ -2429,7 +2465,7 @@ impl eframe::App for GDriveApp {
                         }
                     } else {
                         ui.label(
-                            egui::RichText::new(self.tab.label())
+                            egui::RichText::new(self.tab.label_i18n(self.is_en()))
                                 .strong()
                                 .color(pal.text_primary),
                         );
@@ -2443,26 +2479,26 @@ impl eframe::App for GDriveApp {
                     let can_act = self.hub.is_some() && !self.busy;
                     if !self.items.is_empty() {
                         if self.selected_ids.is_empty() {
-                            if ui.small_button("Pilih Semua").clicked() {
+                            if ui.small_button(self.tr("Pilih Semua", "Select All")).clicked() {
                                 for item in
                                     self.items.iter().filter(|i| self.type_filter.matches(i))
                                 {
                                     self.selected_ids.insert(item.id.clone());
                                 }
                             }
-                        } else if ui.small_button("Batal Pilih").clicked() {
+                        } else if ui.small_button(self.tr("Batal Pilih", "Deselect")).clicked() {
                             self.selected_ids.clear();
                         }
                     }
 
-                    if ui.button(self.type_filter.label()).clicked() {
+                    if ui.button(self.type_filter.label_i18n(self.is_en())).clicked() {
                         self.type_filter = self.type_filter.next();
                     }
                     if self.tab == ViewTab::MyDrive || self.tab == ViewTab::SharedDrives {
                         let scope_txt = if self.search_in_folder_only {
-                            "Cari: Folder Ini"
+                            self.tr("Cari: Folder Ini", "Scope: This Folder")
                         } else {
-                            "Cari: Semua"
+                            self.tr("Cari: Semua", "Scope: Everywhere")
                         };
                         if ui.small_button(scope_txt).clicked() {
                             self.search_in_folder_only = !self.search_in_folder_only;
@@ -2472,14 +2508,21 @@ impl eframe::App for GDriveApp {
                         }
                     }
                     if ui
-                        .add_enabled(can_act, egui::Button::new(self.search_time_filter.label()).small())
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new(self.search_time_filter.label_i18n(self.is_en()))
+                                .small(),
+                        )
                         .clicked()
                     {
                         self.search_time_filter = self.search_time_filter.next();
                         self.refresh_current(ctx.clone(), None);
                     }
                     if ui
-                        .add_enabled(can_act, egui::Button::new(self.sort_mode.label()).small())
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new(self.sort_mode.label_i18n(self.is_en())).small(),
+                        )
                         .clicked()
                     {
                         self.sort_mode = self.sort_mode.next();
@@ -2785,10 +2828,12 @@ impl eframe::App for GDriveApp {
                 let mut copied_link: Option<String> = None;
                 let mut load_more = false;
 
+                let q_local = self.search_query.trim().to_lowercase();
                 let filtered_items: Vec<DriveItem> = self
                     .items
                     .iter()
                     .filter(|i| self.type_filter.matches(i))
+                    .filter(|i| q_local.is_empty() || i.name.to_lowercase().contains(&q_local))
                     .cloned()
                     .collect();
 
