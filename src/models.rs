@@ -13,7 +13,7 @@ pub type Hub = DriveHub<
 pub const MAX_THUMBNAIL_CACHE: usize = 48;
 pub const MAX_TRANSFER_HISTORY: usize = 120;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DriveItem {
     pub id: String,
     pub name: String,
@@ -65,6 +65,96 @@ pub struct RevisionEntry {
     pub modified_str: String,
     pub size_bytes: Option<i64>,
     pub author: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SizeFilter {
+    All,
+    Over10MB,
+    Over100MB,
+}
+
+impl SizeFilter {
+    pub fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                SizeFilter::All => "Size: All",
+                SizeFilter::Over10MB => "Size: >10 MB",
+                SizeFilter::Over100MB => "Size: >100 MB",
+            }
+        } else {
+            match self {
+                SizeFilter::All => "Ukuran: Semua",
+                SizeFilter::Over10MB => "Ukuran: >10 MB",
+                SizeFilter::Over100MB => "Ukuran: >100 MB",
+            }
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SizeFilter::All => SizeFilter::Over10MB,
+            SizeFilter::Over10MB => SizeFilter::Over100MB,
+            SizeFilter::Over100MB => SizeFilter::All,
+        }
+    }
+
+    pub fn matches(self, item: &DriveItem) -> bool {
+        match self {
+            SizeFilter::All => true,
+            SizeFilter::Over10MB => item.size_bytes.unwrap_or(0) >= 10 * 1024 * 1024,
+            SizeFilter::Over100MB => item.size_bytes.unwrap_or(0) >= 100 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UploadConflictMode {
+    Rename,
+    Overwrite,
+    Skip,
+}
+
+impl UploadConflictMode {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "overwrite" => Self::Overwrite,
+            "skip" => Self::Skip,
+            _ => Self::Rename,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Overwrite => "overwrite",
+            Self::Skip => "skip",
+        }
+    }
+
+    pub fn label_i18n(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::Rename => "Keep Both (Rename)",
+                Self::Overwrite => "Overwrite Existing",
+                Self::Skip => "Skip Existing",
+            }
+        } else {
+            match self {
+                Self::Rename => "Simpan Keduanya",
+                Self::Overwrite => "Timpa File Lama",
+                Self::Skip => "Lewati Jika Ada",
+            }
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Rename => Self::Overwrite,
+            Self::Overwrite => Self::Skip,
+            Self::Skip => Self::Rename,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +312,8 @@ pub struct AppSettings {
     pub export_sheets_fmt: String,
     #[serde(default = "default_slides_fmt")]
     pub export_slides_fmt: String,
+    #[serde(default = "default_conflict_mode")]
+    pub upload_conflict_mode: String,
 }
 
 fn default_true() -> bool {
@@ -244,6 +336,10 @@ fn default_slides_fmt() -> String {
     "pptx".to_string()
 }
 
+fn default_conflict_mode() -> String {
+    "rename".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -258,6 +354,7 @@ impl Default for AppSettings {
             export_docs_fmt: "pdf".to_string(),
             export_sheets_fmt: "xlsx".to_string(),
             export_slides_fmt: "pptx".to_string(),
+            upload_conflict_mode: "rename".to_string(),
         }
     }
 }

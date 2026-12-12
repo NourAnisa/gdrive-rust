@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use eframe::egui;
 use google_drive3::yup_oauth2;
 
-use crate::models::{AccountEntry, AccountRegistry, AppSettings, BgMessage};
+use crate::models::{AccountEntry, AccountRegistry, AppSettings, BgMessage, DriveItem};
 
 pub struct GuiFlowDelegate {
     pub tx: mpsc::Sender<BgMessage>,
@@ -83,6 +83,27 @@ pub fn save_registry(reg: &AccountRegistry) {
     }
     if let Ok(json) = serde_json::to_string_pretty(reg) {
         let _ = std::fs::write(reg_path, json);
+    }
+}
+
+pub fn load_instant_cache(account_id: &str) -> Vec<DriveItem> {
+    let p = resolve_app_file(&format!("accounts/cache_{account_id}.json"));
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(items) = serde_json::from_str::<Vec<DriveItem>>(&raw) {
+            return items;
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_instant_cache(account_id: &str, items: &[DriveItem]) {
+    let p = resolve_app_file(&format!("accounts/cache_{account_id}.json"));
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let slice = &items[..items.len().min(60)];
+    if let Ok(json) = serde_json::to_string(slice) {
+        let _ = std::fs::write(p, json);
     }
 }
 

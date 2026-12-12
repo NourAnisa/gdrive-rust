@@ -35,6 +35,7 @@ struct GDriveApp {
     search_time_filter: SearchTimeFilter,
     sort_mode: SortMode,
     type_filter: TypeFilter,
+    size_filter: SizeFilter,
     view_grid: bool,
     dark_mode: bool,
 
@@ -96,6 +97,11 @@ impl GDriveApp {
             _ => SortMode::Name,
         };
         apply_theme(&cc.egui_ctx, dark_mode);
+        let cached_items = registry
+            .active_id
+            .as_deref()
+            .map(load_instant_cache)
+            .unwrap_or_default();
 
         let mut app = Self {
             rt,
@@ -104,7 +110,7 @@ impl GDriveApp {
             tx,
             rx,
             tab: ViewTab::MyDrive,
-            items: Vec::new(),
+            items: cached_items,
             selected_ids: HashSet::new(),
             next_page_token: None,
             breadcrumbs: vec![("root".to_string(), "My Drive".to_string())],
@@ -113,6 +119,7 @@ impl GDriveApp {
             search_time_filter: SearchTimeFilter::Anytime,
             sort_mode,
             type_filter: TypeFilter::All,
+            size_filter: SizeFilter::All,
             view_grid,
             dark_mode,
             busy: true,
@@ -629,21 +636,58 @@ impl GDriveApp {
         self.progress = Some(progress.clone());
 
         let parent_id = self.current_folder_id();
+        let conflict_mode = UploadConflictMode::from_str(&self.settings.upload_conflict_mode);
         let tx = self.tx.clone();
         self.busy = true;
         self.status_is_error = false;
         self.status_text = format!("Mengupload {} item...", paths.len());
 
         self.rt.spawn(async move {
+            let mut existing_by_name: HashMap<String, String> = HashMap::new();
+            if conflict_mode != UploadConflictMode::Rename && paths.iter().any(|p| p.is_file()) {
+                if let Ok((existing, _)) = fetch_files(
+                    &hub,
+                    ViewTab::MyDrive,
+                    Some(&parent_id),
+                    None,
+                    "name",
+                    None,
+                )
+                .await
+                {
+                    for it in existing {
+                        if !it.is_folder {
+                            existing_by_name.insert(it.name, it.id);
+                        }
+                    }
+                }
+            }
+
             let mut uploaded_files = 0usize;
+            let mut skipped_files = 0usize;
             for path in &paths {
                 let res = if path.is_dir() {
                     upload_folder_recursive(&hub, path, &parent_id, progress.clone(), ctx.clone())
                         .await
                 } else if path.is_file() {
-                    do_upload_resumable(&hub, path, &parent_id, progress.clone(), ctx.clone())
-                        .await
-                        .map(|_| 1)
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("uploaded_file");
+                    match (conflict_mode, existing_by_name.get(fname)) {
+                        (UploadConflictMode::Skip, Some(_)) => {
+                            skipped_files += 1;
+                            Ok(0)
+                        }
+                        (UploadConflictMode::Overwrite, Some(file_id)) => {
+                            do_update_resumable(&hub, path, file_id, progress.clone(), ctx.clone())
+                                .await
+                                .map(|_| 1)
+                        }
+                        _ => do_upload_resumable(&hub, path, &parent_id, progress.clone(), ctx.clone())
+                            .await
+                            .map(|_| 1),
+                    }
                 } else {
                     Ok(0)
                 };
@@ -659,10 +703,12 @@ impl GDriveApp {
                     }
                 }
             }
-            let _ = tx.send(BgMessage::ActionDone(
-                format!("Berhasil mengupload {uploaded_files} file"),
-                true,
-            ));
+            let summary = if skipped_files > 0 {
+                format!("Berhasil upload {uploaded_files} file ({skipped_files} dilewati)")
+            } else {
+                format!("Berhasil mengupload {uploaded_files} file")
+            };
+            let _ = tx.send(BgMessage::ActionDone(summary, true));
             ctx.request_repaint();
         });
     }
@@ -1709,6 +1755,14 @@ impl eframe::App for GDriveApp {
                         self.items.extend(items);
                     } else {
                         self.items = items;
+                        if self.tab == ViewTab::MyDrive
+                            && self.current_folder_id() == "root"
+                            && self.search_query.trim().is_empty()
+                        {
+                            if let Some(acc_id) = self.registry.active_id.as_deref() {
+                                save_instant_cache(acc_id, &self.items);
+                            }
+                        }
                     }
                     self.next_page_token = next_page_token;
                     self.busy = false;
@@ -1954,6 +2008,46 @@ impl eframe::App for GDriveApp {
             self.upload_paths(dropped, ctx.clone());
         }
 
+        let compact = ctx.content_rect().width() < 640.0;
+        if compact {
+            egui::Panel::top("compact_nav")
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .stroke(egui::Stroke::new(1.0, pal.border)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let can_act = self.hub.is_some() && !self.busy;
+                        if ui.add_enabled(can_act, egui::Button::new("+ Upload").small()).clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                self.upload_paths(paths, ctx.clone());
+                            }
+                        }
+                        for (t, lbl) in [
+                            (ViewTab::MyDrive, "My Drive"),
+                            (ViewTab::Starred, "Bintang"),
+                            (ViewTab::Shared, "Dibagikan"),
+                            (ViewTab::Trash, "Sampah"),
+                        ] {
+                            if ui.selectable_label(self.tab == t, lbl).clicked() && self.tab != t {
+                                self.tab = t;
+                                self.breadcrumbs = vec![("root".to_string(), "My Drive".to_string())];
+                                self.search_query.clear();
+                                self.preview = None;
+                                self.refresh_current(ctx.clone(), None);
+                            }
+                        }
+                        if ui.add_enabled(self.hub.is_some(), egui::Button::new("Analisis").small()).clicked() {
+                            self.show_storage_analyzer = true;
+                            if self.storage_scan_result.is_none() {
+                                self.start_storage_scan(ctx.clone());
+                            }
+                        }
+                    });
+                });
+        } else {
         // Left Sidebar (Fixed width 205px — never moves or stretches)
         egui::Panel::left("sidebar")
             .resizable(false)
@@ -2158,6 +2252,7 @@ impl eframe::App for GDriveApp {
                     }
                 });
             });
+        }
 
         // Clean Top Header (Search + View Toggle + App Controls)
         egui::Panel::top("top_bar")
@@ -2330,6 +2425,9 @@ impl eframe::App for GDriveApp {
 
                     if ui.button(self.type_filter.label_i18n(self.is_en())).clicked() {
                         self.type_filter = self.type_filter.next();
+                    }
+                    if ui.button(self.size_filter.label_i18n(self.is_en())).clicked() {
+                        self.size_filter = self.size_filter.next();
                     }
                     if self.tab == ViewTab::MyDrive || self.tab == ViewTab::SharedDrives {
                         let scope_txt = if self.search_in_folder_only {
@@ -2670,7 +2768,7 @@ impl eframe::App for GDriveApp {
                 let filtered_items: Vec<DriveItem> = self
                     .items
                     .iter()
-                    .filter(|i| self.type_filter.matches(i))
+                    .filter(|i| self.type_filter.matches(i) && self.size_filter.matches(i))
                     .filter(|i| q_local.is_empty() || i.name.to_lowercase().contains(&q_local))
                     .cloned()
                     .collect();
@@ -3965,6 +4063,15 @@ impl eframe::App for GDriveApp {
                         }
                     });
                     ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr("Konflik Upload:", "Upload Conflict:"));
+                        let cur_mode = UploadConflictMode::from_str(&self.settings.upload_conflict_mode);
+                        if ui.button(cur_mode.label_i18n(self.is_en())).clicked() {
+                            self.settings.upload_conflict_mode = cur_mode.next().as_str().to_string();
+                            save_settings(&self.settings);
+                        }
+                    });
+                    ui.separator();
                     ui.label("Format Export Default:");
                     ui.horizontal(|ui| {
                         ui.label("Docs:");
@@ -4188,5 +4295,22 @@ mod tests {
             export_mime_and_ext("application/vnd.google-apps.spreadsheet", &s),
             Some(("text/csv", "csv"))
         );
+    }
+
+    #[test]
+    fn test_size_filter_and_conflict_mode() {
+        let mut small = sample_item("text/plain", false);
+        small.size_bytes = Some(512);
+        let mut big = sample_item("application/zip", false);
+        big.size_bytes = Some(25 * 1024 * 1024);
+
+        assert!(SizeFilter::All.matches(&small));
+        assert!(!SizeFilter::Over10MB.matches(&small));
+        assert!(SizeFilter::Over10MB.matches(&big));
+        assert!(!SizeFilter::Over100MB.matches(&big));
+
+        let m = UploadConflictMode::from_str("overwrite");
+        assert_eq!(m.next().as_str(), "skip");
+        assert_eq!(m.next().next().as_str(), "rename");
     }
 }
