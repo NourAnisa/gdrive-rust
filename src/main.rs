@@ -636,6 +636,7 @@ impl GDriveApp {
         let total_bytes = count_total_bytes(&paths);
         let progress = Arc::new(TransferProgress::new(total_bytes));
         progress.set_items_total(paths.len() as u64);
+        progress.set_bandwidth_limit_kbps(self.settings.bandwidth_limit_kbps);
         self.progress = Some(progress.clone());
 
         let parent_id = self.current_folder_id();
@@ -668,44 +669,99 @@ impl GDriveApp {
 
             let mut uploaded_files = 0usize;
             let mut skipped_files = 0usize;
-            for path in &paths {
-                let res = if path.is_dir() {
-                    upload_folder_recursive(&hub, path, &parent_id, progress.clone(), ctx.clone())
-                        .await
-                } else if path.is_file() {
+            if paths.len() > 1 && paths.iter().all(|p| p.is_file()) {
+                let sem = Arc::new(tokio::sync::Semaphore::new(3));
+                let mut set = tokio::task::JoinSet::new();
+                for path in paths {
                     let fname = path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("uploaded_file");
-                    match (conflict_mode, existing_by_name.get(fname)) {
-                        (UploadConflictMode::Skip, Some(_)) => {
-                            skipped_files += 1;
-                            Ok(0)
-                        }
-                        (UploadConflictMode::Overwrite, Some(file_id)) => {
-                            do_update_resumable(&hub, path, file_id, progress.clone(), ctx.clone())
-                                .await
-                                .map(|_| 1)
-                        }
-                        _ => do_upload_resumable(&hub, path, &parent_id, progress.clone(), ctx.clone())
-                            .await
-                            .map(|_| 1),
-                    }
-                } else {
-                    Ok(0)
-                };
-
-                match res {
-                    Ok(n) => {
-                        uploaded_files += n;
+                        .unwrap_or("uploaded_file")
+                        .to_string();
+                    let existing_id = existing_by_name.get(&fname).cloned();
+                    if conflict_mode == UploadConflictMode::Skip && existing_id.is_some() {
+                        skipped_files += 1;
                         progress.inc_items_done();
+                        continue;
                     }
-                    Err(e) => {
-                        let _ = tx.send(BgMessage::Error(format!(
-                            "Gagal upload ({uploaded_files} file selesai): {e}"
-                        )));
-                        ctx.request_repaint();
-                        return;
+                    let hub = hub.clone();
+                    let parent_id = parent_id.clone();
+                    let progress = progress.clone();
+                    let ctx = ctx.clone();
+                    let sem = sem.clone();
+                    set.spawn(async move {
+                        let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+                        let res = match (conflict_mode, existing_id) {
+                            (UploadConflictMode::Overwrite, Some(fid)) => {
+                                do_update_resumable(&hub, &path, &fid, progress.clone(), ctx)
+                                    .await
+                            }
+                            _ => {
+                                do_upload_resumable(&hub, &path, &parent_id, progress.clone(), ctx)
+                                    .await
+                            }
+                        };
+                        progress.inc_items_done();
+                        res.map_err(|e| e.to_string())
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(_)) => uploaded_files += 1,
+                        Ok(Err(e)) => {
+                            let _ = tx.send(BgMessage::Error(format!(
+                                "Gagal upload ({uploaded_files} file selesai): {e}"
+                            )));
+                            ctx.request_repaint();
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::Error(format!("Task upload gagal: {e}")));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            } else {
+                for path in &paths {
+                    let res = if path.is_dir() {
+                        upload_folder_recursive(&hub, path, &parent_id, progress.clone(), ctx.clone())
+                            .await
+                    } else if path.is_file() {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("uploaded_file");
+                        match (conflict_mode, existing_by_name.get(fname)) {
+                            (UploadConflictMode::Skip, Some(_)) => {
+                                skipped_files += 1;
+                                Ok(0)
+                            }
+                            (UploadConflictMode::Overwrite, Some(file_id)) => {
+                                do_update_resumable(&hub, path, file_id, progress.clone(), ctx.clone())
+                                    .await
+                                    .map(|_| 1)
+                            }
+                            _ => do_upload_resumable(&hub, path, &parent_id, progress.clone(), ctx.clone())
+                                .await
+                                .map(|_| 1),
+                        }
+                    } else {
+                        Ok(0)
+                    };
+
+                    match res {
+                        Ok(n) => {
+                            uploaded_files += n;
+                            progress.inc_items_done();
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::Error(format!(
+                                "Gagal upload ({uploaded_files} file selesai): {e}"
+                            )));
+                            ctx.request_repaint();
+                            return;
+                        }
                     }
                 }
             }
@@ -747,6 +803,7 @@ impl GDriveApp {
             .sum();
         let progress = Arc::new(TransferProgress::new(total));
         progress.set_items_total(items.len() as u64);
+        progress.set_bandwidth_limit_kbps(self.settings.bandwidth_limit_kbps);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
@@ -766,55 +823,106 @@ impl GDriveApp {
         self.rt.spawn(async move {
             let mut last_path = dest_root.clone();
             let mut file_count = 0usize;
-            for item in &items {
-                if item.is_folder {
-                    match download_folder_recursive(
-                        &hub,
-                        item,
-                        &dest_root,
-                        &settings,
-                        progress.clone(),
-                        ctx.clone(),
-                    )
-                    .await
-                    {
-                        Ok((dir_path, n)) => {
-                            last_path = dir_path;
-                            file_count += n;
+            if items.len() > 1 && items.iter().all(|i| !i.is_folder) {
+                let sem = Arc::new(tokio::sync::Semaphore::new(3));
+                let mut set = tokio::task::JoinSet::new();
+                for item in &items {
+                    let hub = hub.clone();
+                    let item = item.clone();
+                    let dest_root = dest_root.clone();
+                    let settings = settings.clone();
+                    let progress = progress.clone();
+                    let ctx = ctx.clone();
+                    let sem = sem.clone();
+                    set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|e| (e.to_string(), item.clone()))?;
+                        let res = do_download_streaming(
+                            &hub,
+                            &item,
+                            &dest_root,
+                            &settings,
+                            None,
+                            progress.clone(),
+                            ctx,
+                        )
+                        .await
+                        .map_err(|e| (format!("Gagal download {}: {e}", item.name), item));
+                        progress.inc_items_done();
+                        res
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(saved)) => {
+                            last_path = saved;
+                            file_count += 1;
+                        }
+                        Ok(Err((err, item))) => {
+                            let _ = tx.send(BgMessage::DownloadFailed(err, Some(item)));
+                            ctx.request_repaint();
+                            return;
                         }
                         Err(e) => {
-                            let _ = tx.send(BgMessage::DownloadFailed(
-                                format!("Gagal download folder {}: {e}", item.name),
-                                Some(item.clone()),
-                            ));
+                            let _ = tx.send(BgMessage::Error(format!("Task download gagal: {e}")));
                             ctx.request_repaint();
                             return;
                         }
                     }
-                } else {
-                    match do_download_streaming(
-                        &hub,
-                        item,
-                        &dest_root,
-                        &settings,
-                        None,
-                        progress.clone(),
-                        ctx.clone(),
-                    )
-                    .await
-                    {
-                        Ok(saved) => {
-                            last_path = saved;
-                            file_count += 1;
-                            progress.inc_items_done();
+                }
+            } else {
+                for item in &items {
+                    if item.is_folder {
+                        match download_folder_recursive(
+                            &hub,
+                            item,
+                            &dest_root,
+                            &settings,
+                            progress.clone(),
+                            ctx.clone(),
+                        )
+                        .await
+                        {
+                            Ok((dir_path, n)) => {
+                                last_path = dir_path;
+                                file_count += n;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMessage::DownloadFailed(
+                                    format!("Gagal download folder {}: {e}", item.name),
+                                    Some(item.clone()),
+                                ));
+                                ctx.request_repaint();
+                                return;
+                            }
                         }
-                        Err(e) => {
-                            let _ = tx.send(BgMessage::DownloadFailed(
-                                format!("Gagal download {}: {e}", item.name),
-                                Some(item.clone()),
-                            ));
-                            ctx.request_repaint();
-                            return;
+                    } else {
+                        match do_download_streaming(
+                            &hub,
+                            item,
+                            &dest_root,
+                            &settings,
+                            None,
+                            progress.clone(),
+                            ctx.clone(),
+                        )
+                        .await
+                        {
+                            Ok(saved) => {
+                                last_path = saved;
+                                file_count += 1;
+                                progress.inc_items_done();
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMessage::DownloadFailed(
+                                    format!("Gagal download {}: {e}", item.name),
+                                    Some(item.clone()),
+                                ));
+                                ctx.request_repaint();
+                                return;
+                            }
                         }
                     }
                 }
@@ -1325,16 +1433,20 @@ impl GDriveApp {
 
         let total_bytes = count_total_bytes(std::slice::from_ref(&local_dir));
         let progress = Arc::new(TransferProgress::new(total_bytes));
+        progress.set_bandwidth_limit_kbps(self.settings.bandwidth_limit_kbps);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
         self.status_text = format!("Menyinkronkan subfolder & file ke {target_name}...");
 
+        let settings_clone = self.settings.clone();
+        let two_way = self.settings.sync_two_way;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let mut queue: Vec<(PathBuf, String)> = vec![(local_dir, target_folder_id)];
             let mut uploaded = 0usize;
             let mut updated = 0usize;
+            let mut downloaded = 0usize;
             let mut skipped = 0usize;
 
             while let Some((cur_dir, drive_parent_id)) = queue.pop() {
@@ -1364,11 +1476,15 @@ impl GDriveApp {
 
                 let mut existing_files: HashMap<String, (String, Option<i64>)> = HashMap::new();
                 let mut existing_folders: HashMap<String, String> = HashMap::new();
+                let mut remote_items_for_dl: Vec<DriveItem> = Vec::new();
                 for r in remote {
                     if r.is_folder {
                         existing_folders.insert(r.name, r.id);
                     } else {
-                        existing_files.insert(r.name, (r.id, r.size_bytes));
+                        existing_files.insert(r.name.clone(), (r.id.clone(), r.size_bytes));
+                        if two_way {
+                            remote_items_for_dl.push(r);
+                        }
                     }
                 }
 
@@ -1454,10 +1570,37 @@ impl GDriveApp {
                         }
                     }
                 }
+                if two_way {
+                    for rit in remote_items_for_dl {
+                        if progress.is_cancelled() {
+                            let _ = tx.send(BgMessage::Error("Sync dibatalkan".to_string()));
+                            ctx.request_repaint();
+                            return;
+                        }
+                        if !cur_dir.join(&rit.name).exists() {
+                            if do_download_streaming(
+                                &hub,
+                                &rit,
+                                &cur_dir,
+                                &settings_clone,
+                                None,
+                                progress.clone(),
+                                ctx.clone(),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                downloaded += 1;
+                            }
+                        }
+                    }
+                }
             }
 
             let _ = tx.send(BgMessage::ActionDone(
-                format!("Sync selesai: {uploaded} baru, {updated} diperbarui, {skipped} sama"),
+                format!(
+                    "Sync selesai: {uploaded} baru, {updated} diperbarui, {downloaded} didownload, {skipped} sama"
+                ),
                 true,
             ));
             ctx.request_repaint();
@@ -1817,9 +1960,13 @@ impl eframe::App for GDriveApp {
                             )),
                         }
                     } else if is_text {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let clipped: String = text.chars().take(20_000).collect();
-                        PreviewContent::Text(clipped)
+                        if item_name.to_lowercase().ends_with(".csv") {
+                            PreviewContent::CsvTable(parse_csv_preview(&bytes))
+                        } else {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let clipped: String = text.chars().take(20_000).collect();
+                            PreviewContent::Text(clipped)
+                        }
                     } else {
                         PreviewContent::Unsupported("Format tidak didukung.".to_string())
                     };
@@ -2197,6 +2344,44 @@ impl eframe::App for GDriveApp {
                         self.refresh_current(ctx.clone(), None);
                     }
                     ui.add_space(2.0);
+                }
+
+                if !self.settings.pinned_folders.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(self.tr("Pin Cepat", "Pinned"))
+                            .size(11.5)
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    let mut jump_pin: Option<(String, String)> = None;
+                    for pf in self.settings.pinned_folders.iter().take(8) {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("* {}", pf.name))
+                                        .size(12.5)
+                                        .color(pal.text_primary),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .min_size(egui::vec2(inner_w, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            jump_pin = Some((pf.id.clone(), pf.name.clone()));
+                        }
+                    }
+                    if let Some((pid, pname)) = jump_pin {
+                        self.tab = ViewTab::MyDrive;
+                        self.breadcrumbs = vec![
+                            ("root".to_string(), "My Drive".to_string()),
+                            (pid, pname),
+                        ];
+                        self.search_query.clear();
+                        self.preview = None;
+                        self.refresh_current(ctx.clone(), None);
+                    }
                 }
 
                 // Push quota to bottom of sidebar
@@ -2681,6 +2866,26 @@ impl eframe::App for GDriveApp {
                                     .font(egui::TextStyle::Monospace),
                             );
                         }
+                        PreviewContent::CsvTable(rows) => {
+                            egui::ScrollArea::horizontal().show(ui, |ui| {
+                                egui::Grid::new("csv_preview_grid")
+                                    .striped(true)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (r_idx, row) in rows.iter().enumerate() {
+                                            for cell in row {
+                                                let txt = if r_idx == 0 {
+                                                    egui::RichText::new(cell).strong()
+                                                } else {
+                                                    egui::RichText::new(cell)
+                                                };
+                                                ui.label(txt);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        }
                         PreviewContent::Image(tex) => {
                             let avail = ui.available_width();
                             let tex_size = tex.resolution_vec2();
@@ -2802,6 +3007,7 @@ impl eframe::App for GDriveApp {
                 let mut star_req: Option<DriveItem> = None;
                 let mut restore_req: Option<DriveItem> = None;
                 let mut delete_req: Option<DriveItem> = None;
+                let mut pin_req: Option<DriveItem> = None;
                 let mut export_req: Option<(DriveItem, &'static str, &'static str)> = None;
                 let mut copied_link: Option<String> = None;
                 let mut load_more = false;
@@ -3134,6 +3340,22 @@ impl eframe::App for GDriveApp {
                                                         move_req = Some(item.clone());
                                                         ui.close();
                                                     }
+                                                    if item.is_folder {
+                                                        let is_pinned = self
+                                                            .settings
+                                                            .pinned_folders
+                                                            .iter()
+                                                            .any(|p| p.id == item.id);
+                                                        let pin_lbl = if is_pinned {
+                                                            "Lepas Pin"
+                                                        } else {
+                                                            "Pin ke Sidebar"
+                                                        };
+                                                        if ui.button(pin_lbl).clicked() {
+                                                            pin_req = Some(item.clone());
+                                                            ui.close();
+                                                        }
+                                                    }
                                                     ui.separator();
                                                     if ui
                                                         .add_enabled(
@@ -3307,6 +3529,22 @@ impl eframe::App for GDriveApp {
                 }
                 if let Some((item, mime, ext)) = export_req {
                     self.export_item_as(item, mime, ext, ctx.clone());
+                }
+                if let Some(item) = pin_req {
+                    if let Some(pos) = self
+                        .settings
+                        .pinned_folders
+                        .iter()
+                        .position(|p| p.id == item.id)
+                    {
+                        self.settings.pinned_folders.remove(pos);
+                    } else {
+                        self.settings.pinned_folders.push(PinnedFolder {
+                            id: item.id,
+                            name: item.name,
+                        });
+                    }
+                    save_settings(&self.settings);
                 }
                 if let Some(item) = preview_req {
                     self.open_preview(item, ctx.clone());
@@ -3510,6 +3748,16 @@ impl eframe::App for GDriveApp {
                         }
                     });
 
+                    ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut self.settings.sync_two_way,
+                            "Sync 2-Arah (Download file baru dari Drive ke lokal)",
+                        )
+                        .changed()
+                    {
+                        save_settings(&self.settings);
+                    }
                     ui.separator();
                     ui.label("Simpan sebagai Profil:");
                     ui.horizontal(|ui| {
@@ -4113,6 +4361,25 @@ impl eframe::App for GDriveApp {
                             save_settings(&self.settings);
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr("Batas Kecepatan:", "Speed Limit:"));
+                        let bw_lbl = match self.settings.bandwidth_limit_kbps {
+                            0 => "Tanpa Batas",
+                            1024 => "1 MB/s",
+                            3072 => "3 MB/s",
+                            _ => "5 MB/s",
+                        };
+                        if ui.button(bw_lbl).clicked() {
+                            self.settings.bandwidth_limit_kbps =
+                                match self.settings.bandwidth_limit_kbps {
+                                    0 => 1024,
+                                    1024 => 3072,
+                                    3072 => 5120,
+                                    _ => 0,
+                                };
+                            save_settings(&self.settings);
+                        }
+                    });
                     ui.separator();
                     ui.label("Format Export Default:");
                     ui.horizontal(|ui| {
@@ -4368,5 +4635,11 @@ mod tests {
         assert_eq!(p.fraction(), Some(0.0));
         p.done.store(5_000, Ordering::Relaxed);
         assert_eq!(p.fraction(), Some(0.5));
+        p.set_bandwidth_limit_kbps(1024);
+        assert_eq!(p.max_bytes_per_sec.load(Ordering::Relaxed), 1024 * 1024);
+
+        let rows = parse_csv_preview(b"name,size\n\"doc.pdf\",1024\nimg.png,2048");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1], vec!["doc.pdf", "1024"]);
     }
 }

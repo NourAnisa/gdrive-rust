@@ -290,6 +290,12 @@ pub struct SyncProfile {
     pub drive_folder_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PinnedFolder {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
     pub sync_local_dir: Option<String>,
@@ -314,6 +320,12 @@ pub struct AppSettings {
     pub export_slides_fmt: String,
     #[serde(default = "default_conflict_mode")]
     pub upload_conflict_mode: String,
+    #[serde(default)]
+    pub pinned_folders: Vec<PinnedFolder>,
+    #[serde(default)]
+    pub sync_two_way: bool,
+    #[serde(default)]
+    pub bandwidth_limit_kbps: u64,
 }
 
 fn default_true() -> bool {
@@ -355,6 +367,9 @@ impl Default for AppSettings {
             export_sheets_fmt: "xlsx".to_string(),
             export_slides_fmt: "pptx".to_string(),
             upload_conflict_mode: "rename".to_string(),
+            pinned_folders: Vec::new(),
+            sync_two_way: false,
+            bandwidth_limit_kbps: 0,
         }
     }
 }
@@ -471,8 +486,22 @@ pub struct QuotaInfo {
 
 pub enum PreviewContent {
     Text(String),
+    CsvTable(Vec<Vec<String>>),
     Image(egui::TextureHandle),
     Unsupported(String),
+}
+
+pub fn parse_csv_preview(bytes: &[u8]) -> Vec<Vec<String>> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .take(80)
+        .map(|line| {
+            line.split(',')
+                .take(12)
+                .map(|cell| cell.trim().trim_matches('"').to_string())
+                .collect()
+        })
+        .collect()
 }
 
 pub struct PreviewState {
@@ -526,6 +555,7 @@ pub struct TransferProgress {
     pub started_at: std::time::Instant,
     pub current_file: std::sync::Mutex<String>,
     pub last_repaint_ms: AtomicU64,
+    pub max_bytes_per_sec: AtomicU64,
 }
 
 impl TransferProgress {
@@ -540,7 +570,23 @@ impl TransferProgress {
             started_at: std::time::Instant::now(),
             current_file: std::sync::Mutex::new(String::new()),
             last_repaint_ms: AtomicU64::new(0),
+            max_bytes_per_sec: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_bandwidth_limit_kbps(&self, kbps: u64) {
+        self.max_bytes_per_sec.store(kbps.saturating_mul(1024), Ordering::Relaxed);
+    }
+
+    pub fn excess_delay_ms(&self) -> u64 {
+        let max_bps = self.max_bytes_per_sec.load(Ordering::Relaxed);
+        if max_bps == 0 {
+            return 0;
+        }
+        let done = self.done.load(Ordering::Relaxed);
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let expected_ms = done.saturating_mul(1000) / max_bps.max(1);
+        expected_ms.saturating_sub(elapsed_ms).min(150)
     }
 
     pub fn set_items_total(&self, total: u64) {
@@ -694,6 +740,10 @@ impl<R: Read> Read for ProgressReader<R> {
             self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
             if self.progress.should_repaint() {
                 self.ctx.request_repaint();
+            }
+            let delay = self.progress.excess_delay_ms();
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
             }
         }
         Ok(n)

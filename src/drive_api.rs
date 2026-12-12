@@ -610,6 +610,10 @@ pub async fn do_download_streaming(
             if progress.should_repaint() {
                 ctx.request_repaint();
             }
+            let delay = progress.excess_delay_ms();
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
         }
     }
     out_file.flush()?;
