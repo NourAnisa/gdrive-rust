@@ -412,6 +412,7 @@ pub async fn do_upload_resumable(
         ..Default::default()
     };
 
+    progress.set_current_file(&file_name);
     let file = std::fs::File::open(path)?;
     let reader = ProgressReader {
         inner: file,
@@ -443,6 +444,7 @@ pub async fn do_update_resumable(
         .to_string();
 
     let file = std::fs::File::open(path)?;
+    progress.set_current_file(&file_name);
     let reader = ProgressReader {
         inner: file,
         progress,
@@ -580,11 +582,20 @@ pub async fn do_download_streaming(
         Some(ext) if !item.name.ends_with(&format!(".{ext}")) => format!("{}.{ext}", item.name),
         _ => item.name.clone(),
     };
+    progress.set_current_file(&filename);
     let out_path = unique_download_path(dest_dir, &filename);
 
     let mut out_file = io::BufWriter::new(std::fs::File::create(&out_path)?);
     let mut body = response.into_body();
     while let Some(frame_res) = body.frame().await {
+        while progress.is_paused() {
+            if progress.is_cancelled() {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_path);
+                return Err("Transfer dibatalkan".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         if progress.is_cancelled() {
             drop(out_file);
             let _ = std::fs::remove_file(&out_path);
@@ -596,7 +607,9 @@ pub async fn do_download_streaming(
             progress
                 .done
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            ctx.request_repaint();
+            if progress.should_repaint() {
+                ctx.request_repaint();
+            }
         }
     }
     out_file.flush()?;

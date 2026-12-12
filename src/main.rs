@@ -490,6 +490,7 @@ impl GDriveApp {
         let parent_id = self.current_folder_id();
         let total = count_total_bytes(&files);
         let progress = Arc::new(TransferProgress::new(total));
+        progress.set_items_total(files.len() as u64);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
@@ -562,6 +563,7 @@ impl GDriveApp {
             .map(|i| i.size_bytes.unwrap_or(0).max(0) as u64)
             .sum();
         let progress = Arc::new(TransferProgress::new(total));
+        progress.set_items_total(files.len() as u64);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
@@ -633,6 +635,7 @@ impl GDriveApp {
 
         let total_bytes = count_total_bytes(&paths);
         let progress = Arc::new(TransferProgress::new(total_bytes));
+        progress.set_items_total(paths.len() as u64);
         self.progress = Some(progress.clone());
 
         let parent_id = self.current_folder_id();
@@ -693,7 +696,10 @@ impl GDriveApp {
                 };
 
                 match res {
-                    Ok(n) => uploaded_files += n,
+                    Ok(n) => {
+                        uploaded_files += n;
+                        progress.inc_items_done();
+                    }
                     Err(e) => {
                         let _ = tx.send(BgMessage::Error(format!(
                             "Gagal upload ({uploaded_files} file selesai): {e}"
@@ -740,6 +746,7 @@ impl GDriveApp {
             .map(|i| i.size_bytes.unwrap_or(0).max(0) as u64)
             .sum();
         let progress = Arc::new(TransferProgress::new(total));
+        progress.set_items_total(items.len() as u64);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
@@ -799,6 +806,7 @@ impl GDriveApp {
                         Ok(saved) => {
                             last_path = saved;
                             file_count += 1;
+                            progress.inc_items_done();
                         }
                         Err(e) => {
                             let _ = tx.send(BgMessage::DownloadFailed(
@@ -1520,6 +1528,8 @@ impl GDriveApp {
         let dest_root = self.resolved_download_dir();
         let total = rev.size_bytes.unwrap_or(0).max(0) as u64;
         let progress = Arc::new(TransferProgress::new(total));
+        progress.set_items_total(1);
+        progress.set_current_file(&item.name);
         self.progress = Some(progress.clone());
         self.busy = true;
         self.status_is_error = false;
@@ -2559,21 +2569,53 @@ impl eframe::App for GDriveApp {
             )
             .show(ui, |ui| {
                 if let Some(prog) = &self.progress {
-                    if let Some(frac) = prog.fraction() {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(prog.summary())
-                                    .desired_width(ui.available_width() - 70.0)
-                                    .desired_height(14.0),
-                            );
-                            if ui.small_button("Batal").clicked() {
-                                prog.cancel();
-                                self.status_text = "Membatalkan transfer...".to_string();
+                    egui::Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .stroke(egui::Stroke::new(1.0, pal.card_border))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(prog.detail_line())
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Batal").clicked() {
+                                            prog.cancel();
+                                            self.status_text =
+                                                "Membatalkan transfer...".to_string();
+                                        }
+                                        let pause_lbl = if prog.is_paused() {
+                                            "Lanjut"
+                                        } else {
+                                            "Jeda"
+                                        };
+                                        if ui.small_button(pause_lbl).clicked() {
+                                            prog.toggle_pause();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            let frac = prog.fraction().unwrap_or(0.0);
+                            let mut bar = egui::ProgressBar::new(frac)
+                                .text(prog.summary())
+                                .desired_width(ui.available_width())
+                                .desired_height(14.0);
+                            if prog.fraction().is_none() {
+                                bar = bar.animate(true);
                             }
+                            ui.add(bar);
                         });
-                        ui.add_space(4.0);
-                    }
+                    ui.add_space(5.0);
                 }
                 ui.horizontal(|ui| {
                     if self.busy {
@@ -4312,5 +4354,19 @@ mod tests {
         let m = UploadConflictMode::from_str("overwrite");
         assert_eq!(m.next().as_str(), "skip");
         assert_eq!(m.next().next().as_str(), "rename");
+    }
+
+    #[test]
+    fn test_transfer_progress_metrics() {
+        let p = TransferProgress::new(10_000);
+        p.set_items_total(3);
+        p.set_current_file("video.mp4");
+        assert!(!p.is_paused());
+        p.toggle_pause();
+        assert!(p.is_paused());
+        assert!(p.detail_line().contains("video.mp4 (1/3) [Dijeda]"));
+        assert_eq!(p.fraction(), Some(0.0));
+        p.done.store(5_000, Ordering::Relaxed);
+        assert_eq!(p.fraction(), Some(0.5));
     }
 }

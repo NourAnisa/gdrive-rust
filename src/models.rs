@@ -520,6 +520,12 @@ pub struct TransferProgress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancelled: AtomicBool,
+    pub paused: AtomicBool,
+    pub items_done: AtomicU64,
+    pub items_total: AtomicU64,
+    pub started_at: std::time::Instant,
+    pub current_file: std::sync::Mutex<String>,
+    pub last_repaint_ms: AtomicU64,
 }
 
 impl TransferProgress {
@@ -528,7 +534,43 @@ impl TransferProgress {
             done: AtomicU64::new(0),
             total: AtomicU64::new(total),
             cancelled: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            items_done: AtomicU64::new(0),
+            items_total: AtomicU64::new(0),
+            started_at: std::time::Instant::now(),
+            current_file: std::sync::Mutex::new(String::new()),
+            last_repaint_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_items_total(&self, total: u64) {
+        self.items_total.store(total, Ordering::Relaxed);
+    }
+
+    pub fn inc_items_done(&self) {
+        self.items_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_current_file(&self, name: &str) {
+        if let Ok(mut g) = self.current_file.lock() {
+            *g = name.to_string();
+        }
+    }
+
+    pub fn current_file_name(&self) -> String {
+        self.current_file
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_pause(&self) {
+        let cur = self.paused.load(Ordering::Relaxed);
+        self.paused.store(!cur, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn cancel(&self) {
@@ -537,6 +579,42 @@ impl TransferProgress {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn should_repaint(&self) -> bool {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let prev = self.last_repaint_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 80 {
+            self.last_repaint_ms.store(now_ms, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn speed_bytes_per_sec(&self) -> f64 {
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        if elapsed < 0.15 {
+            return 0.0;
+        }
+        self.done.load(Ordering::Relaxed) as f64 / elapsed
+    }
+
+    pub fn eta_display(&self) -> String {
+        let total = self.total.load(Ordering::Relaxed);
+        let done = self.done.load(Ordering::Relaxed);
+        let speed = self.speed_bytes_per_sec();
+        if total == 0 || done >= total || speed < 1.0 {
+            return "--".to_string();
+        }
+        let rem_secs = ((total - done) as f64 / speed).round() as u64;
+        if rem_secs < 60 {
+            format!("{rem_secs}s")
+        } else if rem_secs < 3600 {
+            format!("{}m {:02}s", rem_secs / 60, rem_secs % 60)
+        } else {
+            format!("{}h {:02}m", rem_secs / 3600, (rem_secs % 3600) / 60)
+        }
     }
 
     pub fn fraction(&self) -> Option<f32> {
@@ -551,17 +629,39 @@ impl TransferProgress {
     pub fn summary(&self) -> String {
         let done = self.done.load(Ordering::Relaxed);
         let total = self.total.load(Ordering::Relaxed);
-        if total > 0 {
-            format!(
-                "{} / {} ({:.0}%)",
-                format_size(Some(done as i64)),
-                format_size(Some(total as i64)),
-                (done as f64 / total as f64 * 100.0).min(100.0)
-            )
-        } else if done > 0 {
-            format_size(Some(done as i64))
+        let speed = self.speed_bytes_per_sec();
+        let speed_str = if speed >= 1.0 {
+            format!(" • {}/s", format_size(Some(speed as i64)))
         } else {
             String::new()
+        };
+        if total > 0 {
+            format!(
+                "{} / {} ({:.0}%){} • ETA: {}",
+                format_size(Some(done as i64)),
+                format_size(Some(total as i64)),
+                (done as f64 / total as f64 * 100.0).min(100.0),
+                speed_str,
+                self.eta_display()
+            )
+        } else if done > 0 {
+            format!("{}{}", format_size(Some(done as i64)), speed_str)
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn detail_line(&self) -> String {
+        let name = self.current_file_name();
+        let it_done = self.items_done.load(Ordering::Relaxed);
+        let it_total = self.items_total.load(Ordering::Relaxed);
+        let state = if self.is_paused() { " [Dijeda]" } else { "" };
+        if it_total > 1 && !name.is_empty() {
+            format!("{name} ({}/{it_total}){state}", (it_done + 1).min(it_total))
+        } else if !name.is_empty() {
+            format!("{name}{state}")
+        } else {
+            format!("Mentransfer...{state}")
         }
     }
 }
@@ -574,6 +674,15 @@ pub struct ProgressReader<R> {
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.progress.is_paused() {
+            if self.progress.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Transfer dibatalkan",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if self.progress.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -583,7 +692,9 @@ impl<R: Read> Read for ProgressReader<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
-            self.ctx.request_repaint();
+            if self.progress.should_repaint() {
+                self.ctx.request_repaint();
+            }
         }
         Ok(n)
     }
