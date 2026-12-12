@@ -1,409 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
+mod drive_api;
+mod models;
+
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui;
 use google_drive3::api::{File, Permission, Scope};
-use google_drive3::{DriveHub, hyper_rustls, hyper_util, yup_oauth2};
 use http_body_util::BodyExt;
 
-type Hub = DriveHub<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
->;
-
-#[derive(Clone, Debug)]
-struct DriveItem {
-    id: String,
-    name: String,
-    mime_type: String,
-    is_folder: bool,
-    starred: bool,
-    size_bytes: Option<i64>,
-    modified_str: String,
-    web_view_link: Option<String>,
-    parents: Vec<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewTab {
-    MyDrive,
-    SharedDrives,
-    Starred,
-    Shared,
-    Trash,
-}
-
-impl ViewTab {
-    fn label_i18n(self, en: bool) -> &'static str {
-        if en {
-            match self {
-                ViewTab::MyDrive => "My Drive",
-                ViewTab::SharedDrives => "Shared Drives",
-                ViewTab::Starred => "Starred",
-                ViewTab::Shared => "Shared with Me",
-                ViewTab::Trash => "Trash",
-            }
-        } else {
-            match self {
-                ViewTab::MyDrive => "My Drive",
-                ViewTab::SharedDrives => "Drive Bersama",
-                ViewTab::Starred => "Berbintang",
-                ViewTab::Shared => "Dibagikan",
-                ViewTab::Trash => "Sampah",
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct RevisionEntry {
-    id: String,
-    modified_str: String,
-    size_bytes: Option<i64>,
-    author: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TypeFilter {
-    All,
-    Folders,
-    Images,
-    Docs,
-    Videos,
-}
-
-impl TypeFilter {
-    fn label_i18n(self, en: bool) -> &'static str {
-        if en {
-            match self {
-                TypeFilter::All => "Type: All",
-                TypeFilter::Folders => "Type: Folders",
-                TypeFilter::Images => "Type: Images",
-                TypeFilter::Docs => "Type: Docs",
-                TypeFilter::Videos => "Type: Videos",
-            }
-        } else {
-            match self {
-                TypeFilter::All => "Filter: Semua",
-                TypeFilter::Folders => "Filter: Folder",
-                TypeFilter::Images => "Filter: Gambar",
-                TypeFilter::Docs => "Filter: Dokumen",
-                TypeFilter::Videos => "Filter: Video",
-            }
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            TypeFilter::All => TypeFilter::Folders,
-            TypeFilter::Folders => TypeFilter::Images,
-            TypeFilter::Images => TypeFilter::Docs,
-            TypeFilter::Docs => TypeFilter::Videos,
-            TypeFilter::Videos => TypeFilter::All,
-        }
-    }
-
-    fn matches(self, item: &DriveItem) -> bool {
-        match self {
-            TypeFilter::All => true,
-            TypeFilter::Folders => item.is_folder,
-            TypeFilter::Images => is_image_item(item),
-            TypeFilter::Docs => {
-                is_text_item(item)
-                    || item.mime_type.starts_with("application/vnd.google-apps.")
-                        && !item.is_folder
-                    || item.name.to_lowercase().ends_with(".pdf")
-            }
-            TypeFilter::Videos => {
-                let lower = item.name.to_lowercase();
-                item.mime_type.starts_with("video/")
-                    || lower.ends_with(".mp4")
-                    || lower.ends_with(".mkv")
-                    || lower.ends_with(".mov")
-                    || lower.ends_with(".avi")
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PermEntry {
-    id: String,
-    perm_type: String,
-    role: String,
-    email: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SortMode {
-    Name,
-    Newest,
-    Size,
-}
-
-impl SortMode {
-    fn label_i18n(self, en: bool) -> &'static str {
-        if en {
-            match self {
-                SortMode::Name => "Sort: Name",
-                SortMode::Newest => "Sort: Newest",
-                SortMode::Size => "Sort: Size",
-            }
-        } else {
-            match self {
-                SortMode::Name => "Urut: Nama",
-                SortMode::Newest => "Urut: Terbaru",
-                SortMode::Size => "Urut: Ukuran",
-            }
-        }
-    }
-
-    fn order_by(self) -> &'static str {
-        match self {
-            SortMode::Name => "folder,name",
-            SortMode::Newest => "folder,modifiedTime desc",
-            SortMode::Size => "folder,quotaBytesUsed desc",
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            SortMode::Name => SortMode::Newest,
-            SortMode::Newest => SortMode::Size,
-            SortMode::Size => SortMode::Name,
-        }
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct AccountEntry {
-    id: String,
-    email: String,
-    token_file: String,
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct AccountRegistry {
-    active_id: Option<String>,
-    accounts: Vec<AccountEntry>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct SyncProfile {
-    name: String,
-    local_dir: String,
-    drive_folder_id: String,
-    drive_folder_name: String,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct AppSettings {
-    sync_local_dir: Option<String>,
-    download_dir: Option<String>,
-    #[serde(default)]
-    auto_sync_minutes: u64,
-    #[serde(default)]
-    sync_profiles: Vec<SyncProfile>,
-    #[serde(default = "default_true")]
-    dark_mode: bool,
-    #[serde(default)]
-    view_grid: bool,
-    #[serde(default)]
-    sort_mode: String,
-    #[serde(default = "default_lang")]
-    language: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_lang() -> String {
-    "id".to_string()
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            sync_local_dir: None,
-            download_dir: None,
-            auto_sync_minutes: 0,
-            sync_profiles: Vec::new(),
-            dark_mode: true,
-            view_grid: false,
-            sort_mode: "name".to_string(),
-            language: "id".to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchTimeFilter {
-    Anytime,
-    Last7Days,
-    Last30Days,
-}
-
-impl SearchTimeFilter {
-    fn label_i18n(self, en: bool) -> &'static str {
-        if en {
-            match self {
-                SearchTimeFilter::Anytime => "Time: Any",
-                SearchTimeFilter::Last7Days => "Time: 7 Days",
-                SearchTimeFilter::Last30Days => "Time: 30 Days",
-            }
-        } else {
-            match self {
-                SearchTimeFilter::Anytime => "Waktu: Semua",
-                SearchTimeFilter::Last7Days => "Waktu: 7 Hari",
-                SearchTimeFilter::Last30Days => "Waktu: 30 Hari",
-            }
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            SearchTimeFilter::Anytime => SearchTimeFilter::Last7Days,
-            SearchTimeFilter::Last7Days => SearchTimeFilter::Last30Days,
-            SearchTimeFilter::Last30Days => SearchTimeFilter::Anytime,
-        }
-    }
-
-    fn days_ago(self) -> Option<u64> {
-        match self {
-            SearchTimeFilter::Anytime => None,
-            SearchTimeFilter::Last7Days => Some(7),
-            SearchTimeFilter::Last30Days => Some(30),
-        }
-    }
-}
-
-struct QuotaInfo {
-    email: String,
-    used_bytes: i64,
-    limit_bytes: Option<i64>,
-}
-
-enum PreviewContent {
-    Text(String),
-    Image(egui::TextureHandle),
-    Unsupported(String),
-}
-
-struct PreviewState {
-    item_name: String,
-    content: PreviewContent,
-}
-
-struct TransferProgress {
-    done: AtomicU64,
-    total: AtomicU64,
-    cancelled: AtomicBool,
-}
-
-impl TransferProgress {
-    fn new(total: u64) -> Self {
-        Self {
-            done: AtomicU64::new(0),
-            total: AtomicU64::new(total),
-            cancelled: AtomicBool::new(false),
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
-    }
-
-    fn fraction(&self) -> Option<f32> {
-        let total = self.total.load(Ordering::Relaxed);
-        if total == 0 {
-            return None;
-        }
-        let done = self.done.load(Ordering::Relaxed).min(total);
-        Some(done as f32 / total as f32)
-    }
-
-    fn summary(&self) -> String {
-        let done = self.done.load(Ordering::Relaxed);
-        let total = self.total.load(Ordering::Relaxed);
-        if total > 0 {
-            format!(
-                "{} / {} ({:.0}%)",
-                format_size(Some(done as i64)),
-                format_size(Some(total as i64)),
-                (done as f64 / total as f64 * 100.0).min(100.0)
-            )
-        } else if done > 0 {
-            format_size(Some(done as i64))
-        } else {
-            String::new()
-        }
-    }
-}
-
-struct ProgressReader<R> {
-    inner: R,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-}
-
-impl<R: Read> Read for ProgressReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.progress.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Transfer dibatalkan",
-            ));
-        }
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
-            self.ctx.request_repaint();
-        }
-        Ok(n)
-    }
-}
-
-impl<R: Seek> Seek for ProgressReader<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let offset = self.inner.seek(pos)?;
-        self.progress.done.store(offset, Ordering::Relaxed);
-        Ok(offset)
-    }
-}
-
-enum BgMessage {
-    Connected {
-        hub: Arc<Hub>,
-        quota: Option<QuotaInfo>,
-    },
-    FilesLoaded {
-        items: Vec<DriveItem>,
-        next_page_token: Option<String>,
-        append: bool,
-    },
-    FoldersForMove(Vec<DriveItem>),
-    PermissionsLoaded(Vec<PermEntry>),
-    RevisionsLoaded(Vec<RevisionEntry>),
-    AuthUrl(String),
-    PreviewLoaded {
-        item_name: String,
-        bytes: Vec<u8>,
-        is_image: bool,
-        is_text: bool,
-    },
-    ActionDone(String, bool),
-    DownloadDone(String, PathBuf),
-    Error(String),
-}
+use crate::config::*;
+use crate::drive_api::*;
+use crate::models::*;
 
 struct GDriveApp {
     rt: tokio::runtime::Runtime,
@@ -458,6 +71,14 @@ struct GDriveApp {
     focus_search: bool,
     clipboard_cut: Vec<DriveItem>,
     confirm_delete: Option<DriveItem>,
+    transfer_history: Vec<TransferRecord>,
+    thumb_cache: HashMap<String, egui::TextureHandle>,
+    thumb_order: Vec<String>,
+    thumb_inflight: HashSet<String>,
+    thumb_failed: HashSet<String>,
+    show_storage_analyzer: bool,
+    storage_scan_busy: bool,
+    storage_scan_result: Option<StorageScanResult>,
 }
 
 impl GDriveApp {
@@ -526,6 +147,14 @@ impl GDriveApp {
             focus_search: false,
             clipboard_cut: Vec::new(),
             confirm_delete: None,
+            transfer_history: Vec::new(),
+            thumb_cache: HashMap::new(),
+            thumb_order: Vec::new(),
+            thumb_inflight: HashSet::new(),
+            thumb_failed: HashSet::new(),
+            show_storage_analyzer: false,
+            storage_scan_busy: false,
+            storage_scan_result: None,
         };
 
         app.connect_drive(cc.egui_ctx.clone());
@@ -981,6 +610,7 @@ impl GDriveApp {
             let _ = tx.send(BgMessage::DownloadDone(
                 format!("ZIP tersimpan di: {}", zip_path.display()),
                 dest_root,
+                None,
             ));
             ctx.request_repaint();
         });
@@ -1071,6 +701,12 @@ impl GDriveApp {
             format!("Mendownload {} item...", items.len())
         };
 
+        let settings = self.settings.clone();
+        let first_retry = if items.len() == 1 {
+            Some(items[0].clone())
+        } else {
+            None
+        };
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let mut last_path = dest_root.clone();
@@ -1081,6 +717,7 @@ impl GDriveApp {
                         &hub,
                         item,
                         &dest_root,
+                        &settings,
                         progress.clone(),
                         ctx.clone(),
                     )
@@ -1091,7 +728,10 @@ impl GDriveApp {
                             file_count += n;
                         }
                         Err(e) => {
-                            let _ = tx.send(BgMessage::Error(format!("Gagal download folder: {e}")));
+                            let _ = tx.send(BgMessage::DownloadFailed(
+                                format!("Gagal download folder {}: {e}", item.name),
+                                Some(item.clone()),
+                            ));
                             ctx.request_repaint();
                             return;
                         }
@@ -1101,6 +741,8 @@ impl GDriveApp {
                         &hub,
                         item,
                         &dest_root,
+                        &settings,
+                        None,
                         progress.clone(),
                         ctx.clone(),
                     )
@@ -1111,7 +753,10 @@ impl GDriveApp {
                             file_count += 1;
                         }
                         Err(e) => {
-                            let _ = tx.send(BgMessage::Error(format!("Gagal download: {e}")));
+                            let _ = tx.send(BgMessage::DownloadFailed(
+                                format!("Gagal download {}: {e}", item.name),
+                                Some(item.clone()),
+                            ));
                             ctx.request_repaint();
                             return;
                         }
@@ -1123,7 +768,116 @@ impl GDriveApp {
             } else {
                 format!("Berhasil mendownload {file_count} file ke {}", dest_root.display())
             };
-            let _ = tx.send(BgMessage::DownloadDone(msg, dest_root));
+            let _ = tx.send(BgMessage::DownloadDone(msg, dest_root, first_retry));
+            ctx.request_repaint();
+        });
+    }
+
+    fn export_item_as(
+        &mut self,
+        item: DriveItem,
+        mime: &'static str,
+        ext: &'static str,
+        ctx: egui::Context,
+    ) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        let dest_root = self.resolved_download_dir();
+        let progress = Arc::new(TransferProgress::new(0));
+        self.progress = Some(progress.clone());
+        self.busy = true;
+        self.status_is_error = false;
+        self.status_text = format!("Mengekspor {} (.{ext})...", item.name);
+
+        let settings = self.settings.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match do_download_streaming(
+                &hub,
+                &item,
+                &dest_root,
+                &settings,
+                Some((mime, ext)),
+                progress,
+                ctx.clone(),
+            )
+            .await
+            {
+                Ok(saved) => {
+                    let _ = tx.send(BgMessage::DownloadDone(
+                        format!("Diekspor ke: {}", saved.display()),
+                        dest_root,
+                        Some(item),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::DownloadFailed(
+                        format!("Gagal export {}: {e}", item.name),
+                        Some(item),
+                    ));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn push_transfer_record(&mut self, rec: TransferRecord) {
+        self.transfer_history.push(rec);
+        if self.transfer_history.len() > MAX_TRANSFER_HISTORY {
+            let drain = self.transfer_history.len() - MAX_TRANSFER_HISTORY;
+            self.transfer_history.drain(0..drain);
+        }
+    }
+
+    fn request_thumbnail(&mut self, item: &DriveItem, ctx: egui::Context) {
+        let Some(url) = item.thumbnail_link.clone() else {
+            return;
+        };
+        if self.thumb_cache.contains_key(&item.id)
+            || self.thumb_inflight.contains(&item.id)
+            || self.thumb_failed.contains(&item.id)
+            || self.thumb_inflight.len() >= 3
+        {
+            return;
+        }
+        let item_id = item.id.clone();
+        self.thumb_inflight.insert(item_id.clone());
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match fetch_thumbnail_bytes(&url).await {
+                Ok(bytes) => {
+                    let _ = tx.send(BgMessage::ThumbnailLoaded { item_id, bytes });
+                }
+                Err(_) => {
+                    let _ = tx.send(BgMessage::ThumbnailLoaded {
+                        item_id,
+                        bytes: Vec::new(),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_storage_scan(&mut self, ctx: egui::Context) {
+        let Some(hub) = self.hub.clone() else {
+            return;
+        };
+        if self.storage_scan_busy {
+            return;
+        }
+        self.storage_scan_busy = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match scan_storage_and_duplicates(&hub).await {
+                Ok(res) => {
+                    let _ = tx.send(BgMessage::StorageScanDone(res));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::Error(format!("Gagal scan penyimpanan: {e}")));
+                }
+            }
             ctx.request_repaint();
         });
     }
@@ -1784,6 +1538,7 @@ impl GDriveApp {
             let _ = tx.send(BgMessage::DownloadDone(
                 format!("Revisi v{} tersimpan di: {}", rev.id, out_path.display()),
                 dest_root,
+                None,
             ));
             ctx.request_repaint();
         });
@@ -2004,27 +1759,93 @@ impl eframe::App for GDriveApp {
                     };
                     self.preview = Some(PreviewState { item_name, content });
                 }
+                BgMessage::ThumbnailLoaded { item_id, bytes } => {
+                    self.thumb_inflight.remove(&item_id);
+                    if bytes.is_empty() {
+                        self.thumb_failed.insert(item_id);
+                    } else if let Ok(img) = image::load_from_memory(&bytes) {
+                        let thumb = img.thumbnail(160, 160).to_rgba8();
+                        let size = [thumb.width() as usize, thumb.height() as usize];
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+                        let tex = ctx.load_texture(
+                            format!("thumb_{item_id}"),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        if !self.thumb_cache.contains_key(&item_id) {
+                            while self.thumb_order.len() >= MAX_THUMBNAIL_CACHE {
+                                let oldest = self.thumb_order.remove(0);
+                                self.thumb_cache.remove(&oldest);
+                            }
+                            self.thumb_order.push(item_id.clone());
+                        }
+                        self.thumb_cache.insert(item_id, tex);
+                    } else {
+                        self.thumb_failed.insert(item_id);
+                    }
+                }
+                BgMessage::StorageScanDone(res) => {
+                    self.storage_scan_busy = false;
+                    self.storage_scan_result = Some(res);
+                }
                 BgMessage::ActionDone(s, refresh) => {
                     self.busy = false;
                     self.progress = None;
                     self.status_is_error = false;
                     self.push_log(&s);
+                    let kind = if s.to_lowercase().contains("sync") {
+                        TransferKind::Sync
+                    } else {
+                        TransferKind::Upload
+                    };
+                    if s.contains("Upload") || s.contains("Sync") || s.contains("upload") {
+                        self.push_transfer_record(TransferRecord {
+                            kind,
+                            status: TransferStatus::Success,
+                            summary: s.clone(),
+                            local_path: None,
+                            retry_item: None,
+                        });
+                    }
                     self.status_text = s;
                     if refresh {
                         need_refresh = true;
                     }
                 }
-                BgMessage::DownloadDone(s, dir) => {
+                BgMessage::DownloadDone(s, dir, retry_item) => {
                     self.busy = false;
                     self.progress = None;
                     self.status_is_error = false;
                     self.push_log(&s);
+                    self.push_transfer_record(TransferRecord {
+                        kind: TransferKind::Download,
+                        status: TransferStatus::Success,
+                        summary: s.clone(),
+                        local_path: Some(dir.clone()),
+                        retry_item,
+                    });
                     self.status_text = s;
                     self.last_download_dir = Some(dir);
+                }
+                BgMessage::DownloadFailed(e, retry_item) => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_is_error = true;
+                    self.push_log(&format!("ERROR: {e}"));
+                    self.push_transfer_record(TransferRecord {
+                        kind: TransferKind::Download,
+                        status: TransferStatus::Failed,
+                        summary: e.clone(),
+                        local_path: None,
+                        retry_item,
+                    });
+                    self.status_text = e;
                 }
                 BgMessage::Error(e) => {
                     self.busy = false;
                     self.progress = None;
+                    self.storage_scan_busy = false;
                     self.status_is_error = true;
                     self.push_log(&format!("ERROR: {e}"));
                     self.status_text = e;
@@ -2078,6 +1899,7 @@ impl eframe::App for GDriveApp {
             self.show_accounts_modal = false;
             self.show_settings_modal = false;
             self.show_log_modal = false;
+            self.show_storage_analyzer = false;
             self.show_new_folder = false;
             self.show_sync_modal = false;
             self.confirm_empty_trash = false;
@@ -2317,6 +2139,19 @@ impl eframe::App for GDriveApp {
                                 .strong()
                                 .color(pal.text_primary),
                         );
+                        if ui
+                            .add_enabled(
+                                self.hub.is_some(),
+                                egui::Button::new(self.tr("Analisis & Duplikat", "Analyze & Duplicates"))
+                                    .small(),
+                            )
+                            .clicked()
+                        {
+                            self.show_storage_analyzer = true;
+                            if self.storage_scan_result.is_none() {
+                                self.start_storage_scan(ctx.clone());
+                            }
+                        }
                         ui.separator();
                     }
                 });
@@ -2825,6 +2660,7 @@ impl eframe::App for GDriveApp {
                 let mut star_req: Option<DriveItem> = None;
                 let mut restore_req: Option<DriveItem> = None;
                 let mut delete_req: Option<DriveItem> = None;
+                let mut export_req: Option<(DriveItem, &'static str, &'static str)> = None;
                 let mut copied_link: Option<String> = None;
                 let mut load_more = false;
 
@@ -2900,6 +2736,22 @@ impl eframe::App for GDriveApp {
                                                     );
                                                 });
                                                 ui.add_space(4.0);
+                                                if !item.is_folder && item.thumbnail_link.is_some() {
+                                                    self.request_thumbnail(item, ctx.clone());
+                                                    if let Some(tex) = self.thumb_cache.get(&item.id) {
+                                                        ui.centered_and_justified(|ui| {
+                                                            ui.add(
+                                                                egui::Image::new(tex)
+                                                                    .fit_to_exact_size(egui::vec2(
+                                                                        (card_w - 34.0).max(80.0),
+                                                                        88.0,
+                                                                    ))
+                                                                    .corner_radius(6.0),
+                                                            );
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                }
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(&item.name)
@@ -3110,6 +2962,17 @@ impl eframe::App for GDriveApp {
                                                             ui.close();
                                                         }
                                                     }
+                                                    let exp_opts = export_options_for_mime(&item.mime_type);
+                                                    if !exp_opts.is_empty() {
+                                                        ui.menu_button("Export As...", |ui| {
+                                                            for &(label, mime, ext) in exp_opts {
+                                                                if ui.add_enabled(can_act, egui::Button::new(label)).clicked() {
+                                                                    export_req = Some((item.clone(), mime, ext));
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        });
+                                                    }
                                                     if ui.add_enabled(can_act, egui::Button::new("Rename")).clicked() {
                                                         rename_req = Some(item.clone());
                                                         ui.close();
@@ -3299,6 +3162,9 @@ impl eframe::App for GDriveApp {
                 }
                 if let Some(item) = download_req {
                     self.download_items(vec![item], ctx.clone());
+                }
+                if let Some((item, mime, ext)) = export_req {
+                    self.export_item_as(item, mime, ext, ctx.clone());
                 }
                 if let Some(item) = preview_req {
                     self.open_preview(item, ctx.clone());
@@ -3846,17 +3712,64 @@ impl eframe::App for GDriveApp {
             }
         }
 
-        // Modal: Log Aktivitas
+        // Modal: Riwayat Transfer & Log Aktivitas
         if self.show_log_modal {
             let mut close_log = false;
-            egui::Window::new("Log Aktivitas")
+            let mut retry_download: Option<DriveItem> = None;
+            egui::Window::new("Riwayat Transfer & Log")
                 .collapsible(false)
-                .resizable(false)
+                .resizable(true)
+                .default_size([520.0, 360.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Riwayat Transfer ({})",
+                            self.transfer_history.len()
+                        ))
+                        .strong(),
+                    );
                     egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .min_scrolled_height(140.0)
+                        .id_salt("transfer_history_scroll")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            if self.transfer_history.is_empty() {
+                                ui.label("Belum ada transfer di sesi ini.");
+                            } else {
+                                for rec in self.transfer_history.iter().rev() {
+                                    ui.horizontal(|ui| {
+                                        let kind_lbl = match rec.kind {
+                                            TransferKind::Upload => "UP",
+                                            TransferKind::Download => "DL",
+                                            TransferKind::Sync => "SYNC",
+                                        };
+                                        let (st_lbl, st_col) = match rec.status {
+                                            TransferStatus::Success => ("OK", pal.accent),
+                                            TransferStatus::Failed => ("GAGAL", pal.error_text),
+                                        };
+                                        ui.label(egui::RichText::new(format!("[{kind_lbl} {st_lbl}]")).color(st_col).strong().size(11.0));
+                                        ui.add(egui::Label::new(egui::RichText::new(&rec.summary).size(12.0)).truncate());
+                                        if let Some(dir) = &rec.local_path {
+                                            if ui.small_button("Folder").clicked() {
+                                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                            }
+                                        }
+                                        if rec.status == TransferStatus::Failed {
+                                            if let Some(item) = &rec.retry_item {
+                                                if ui.small_button("Retry").clicked() {
+                                                    retry_download = Some(item.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Log Aktivitas").strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("activity_log_scroll")
+                        .max_height(120.0)
                         .show(ui, |ui| {
                             if self.activity_log.is_empty() {
                                 ui.label("Belum ada aktivitas di sesi ini.");
@@ -3870,14 +3783,141 @@ impl eframe::App for GDriveApp {
                     ui.horizontal(|ui| {
                         if ui.button("Bersihkan Log").clicked() {
                             self.activity_log.clear();
+                            self.transfer_history.clear();
                         }
                         if ui.button("Tutup").clicked() {
                             close_log = true;
                         }
                     });
                 });
+            if let Some(item) = retry_download {
+                self.download_items(vec![item], ctx.clone());
+            }
             if close_log {
                 self.show_log_modal = false;
+            }
+        }
+
+        // Modal: Analisis Penyimpanan & Cari Duplikat
+        if self.show_storage_analyzer {
+            let mut close_scan = false;
+            let mut rescan = false;
+            let mut trash_item: Option<DriveItem> = None;
+            egui::Window::new("Analisis Penyimpanan & Duplikat")
+                .collapsible(false)
+                .resizable(true)
+                .default_size([580.0, 420.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.storage_scan_busy, egui::Button::new("Scan Ulang"))
+                            .clicked()
+                        {
+                            rescan = true;
+                        }
+                        if self.storage_scan_busy {
+                            ui.spinner();
+                            ui.label("Memindai metadata file (hemat RAM & tanpa download)...");
+                        } else if let Some(res) = &self.storage_scan_result {
+                            ui.label(format!(
+                                "{} file dipindai | {} grup duplikat | Hemat: {}",
+                                res.total_scanned,
+                                res.duplicates.len(),
+                                format_size(Some(res.duplicate_waste_bytes))
+                            ));
+                        }
+                    });
+                    ui.separator();
+                    if let Some(res) = self.storage_scan_result.clone() {
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("File Duplikat (MD5 & Ukuran Sama)").strong());
+                                if res.duplicates.is_empty() {
+                                    ui.label(egui::RichText::new("Tidak ada file duplikat ditemukan.").color(pal.text_muted));
+                                } else {
+                                    for (idx, grp) in res.duplicates.iter().enumerate() {
+                                        ui.group(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Grup #{} — {} salinan x {}",
+                                                    idx + 1,
+                                                    grp.items.len(),
+                                                    format_size(Some(grp.size_bytes))
+                                                ))
+                                                .strong()
+                                                .size(12.5),
+                                            );
+                                            for (i_idx, it) in grp.items.iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Label::new(&it.name).truncate());
+                                                    ui.label(egui::RichText::new(&it.modified_str).size(11.0).color(pal.text_muted));
+                                                    if i_idx > 0
+                                                        && ui
+                                                            .add_enabled(
+                                                                !self.busy,
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("Buang ke Sampah")
+                                                                        .color(pal.danger_fg)
+                                                                        .size(11.5),
+                                                                )
+                                                                .small(),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        trash_item = Some(it.clone());
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.label(egui::RichText::new("Top 20 File Terbesar").strong());
+                                for it in &res.largest_files {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format_size(it.size_bytes))
+                                                .strong()
+                                                .color(pal.link),
+                                        );
+                                        ui.add(egui::Label::new(&it.name).truncate());
+                                        if let Some(link) = &it.web_view_link {
+                                            if ui.small_button("Buka").clicked() {
+                                                ctx.open_url(egui::OpenUrl::new_tab(link));
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Sampah").color(pal.danger_fg).size(11.5),
+                                                )
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            trash_item = Some(it.clone());
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Tutup").clicked() {
+                        close_scan = true;
+                    }
+                });
+            if rescan {
+                self.start_storage_scan(ctx.clone());
+            }
+            if let Some(it) = trash_item {
+                self.remove_items(vec![it], false, ctx.clone());
+            }
+            if close_scan {
+                self.show_storage_analyzer = false;
             }
         }
 
@@ -3918,6 +3958,40 @@ impl eframe::App for GDriveApp {
                                 "id".to_string()
                             } else {
                                 "en".to_string()
+                            };
+                            save_settings(&self.settings);
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Format Export Default:");
+                    ui.horizontal(|ui| {
+                        ui.label("Docs:");
+                        if ui.button(self.settings.export_docs_fmt.to_uppercase()).clicked() {
+                            self.settings.export_docs_fmt = match self.settings.export_docs_fmt.as_str() {
+                                "pdf" => "docx",
+                                "docx" => "txt",
+                                "txt" => "md",
+                                _ => "pdf",
+                            }
+                            .to_string();
+                            save_settings(&self.settings);
+                        }
+                        ui.label("Sheets:");
+                        if ui.button(self.settings.export_sheets_fmt.to_uppercase()).clicked() {
+                            self.settings.export_sheets_fmt = match self.settings.export_sheets_fmt.as_str() {
+                                "xlsx" => "csv",
+                                "csv" => "pdf",
+                                _ => "xlsx",
+                            }
+                            .to_string();
+                            save_settings(&self.settings);
+                        }
+                        ui.label("Slides:");
+                        if ui.button(self.settings.export_slides_fmt.to_uppercase()).clicked() {
+                            self.settings.export_slides_fmt = if self.settings.export_slides_fmt == "pptx" {
+                                "pdf".to_string()
+                            } else {
+                                "pptx".to_string()
                             };
                             save_settings(&self.settings);
                         }
@@ -4005,825 +4079,6 @@ impl eframe::App for GDriveApp {
     }
 }
 
-struct Palette {
-    canvas: egui::Color32,
-    panel: egui::Color32,
-    border: egui::Color32,
-    card: egui::Color32,
-    card_border: egui::Color32,
-    text_primary: egui::Color32,
-    text_secondary: egui::Color32,
-    text_muted: egui::Color32,
-    accent: egui::Color32,
-    link: egui::Color32,
-    danger_bg: egui::Color32,
-    danger_fg: egui::Color32,
-    error_text: egui::Color32,
-}
-
-impl Palette {
-    fn for_mode(dark: bool) -> Self {
-        if dark {
-            Self {
-                canvas: egui::Color32::from_rgb(11, 17, 32),
-                panel: egui::Color32::from_rgb(17, 24, 39),
-                border: egui::Color32::from_rgb(30, 41, 59),
-                card: egui::Color32::from_rgb(23, 33, 52),
-                card_border: egui::Color32::from_rgb(38, 52, 77),
-                text_primary: egui::Color32::from_rgb(241, 245, 249),
-                text_secondary: egui::Color32::from_rgb(148, 163, 184),
-                text_muted: egui::Color32::from_rgb(100, 116, 139),
-                accent: egui::Color32::from_rgb(37, 99, 235),
-                link: egui::Color32::from_rgb(96, 165, 250),
-                danger_bg: egui::Color32::from_rgb(69, 26, 26),
-                danger_fg: egui::Color32::from_rgb(252, 165, 165),
-                error_text: egui::Color32::from_rgb(248, 113, 113),
-            }
-        } else {
-            Self {
-                canvas: egui::Color32::from_rgb(241, 245, 249),
-                panel: egui::Color32::from_rgb(255, 255, 255),
-                border: egui::Color32::from_rgb(226, 232, 240),
-                card: egui::Color32::from_rgb(255, 255, 255),
-                card_border: egui::Color32::from_rgb(203, 213, 225),
-                text_primary: egui::Color32::from_rgb(15, 23, 42),
-                text_secondary: egui::Color32::from_rgb(71, 85, 105),
-                text_muted: egui::Color32::from_rgb(100, 116, 139),
-                accent: egui::Color32::from_rgb(37, 99, 235),
-                link: egui::Color32::from_rgb(37, 99, 235),
-                danger_bg: egui::Color32::from_rgb(254, 226, 226),
-                danger_fg: egui::Color32::from_rgb(185, 28, 28),
-                error_text: egui::Color32::from_rgb(220, 38, 38),
-            }
-        }
-    }
-}
-
-fn item_badge(item: &DriveItem) -> (&'static str, egui::Color32, egui::Color32) {
-    if item.is_folder {
-        return (
-            "FOLDER",
-            egui::Color32::from_rgb(66, 48, 18),
-            egui::Color32::from_rgb(251, 191, 36),
-        );
-    }
-    match item.mime_type.as_str() {
-        "application/vnd.google-apps.document" => (
-            "DOC",
-            egui::Color32::from_rgb(23, 46, 84),
-            egui::Color32::from_rgb(96, 165, 250),
-        ),
-        "application/vnd.google-apps.spreadsheet" => (
-            "SHEET",
-            egui::Color32::from_rgb(20, 62, 43),
-            egui::Color32::from_rgb(74, 222, 128),
-        ),
-        "application/vnd.google-apps.presentation" => (
-            "SLIDE",
-            egui::Color32::from_rgb(68, 43, 20),
-            egui::Color32::from_rgb(251, 146, 60),
-        ),
-        _ => (
-            "FILE",
-            egui::Color32::from_rgb(38, 50, 68),
-            egui::Color32::from_rgb(203, 213, 225),
-        ),
-    }
-}
-
-fn is_image_item(item: &DriveItem) -> bool {
-    let lower = item.name.to_lowercase();
-    item.mime_type.starts_with("image/")
-        || lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".gif")
-}
-
-fn is_text_item(item: &DriveItem) -> bool {
-    let lower = item.name.to_lowercase();
-    item.mime_type.starts_with("text/")
-        || item.mime_type == "application/json"
-        || lower.ends_with(".txt")
-        || lower.ends_with(".md")
-        || lower.ends_with(".json")
-        || lower.ends_with(".csv")
-        || lower.ends_with(".log")
-        || lower.ends_with(".rs")
-        || lower.ends_with(".toml")
-        || lower.ends_with(".py")
-        || lower.ends_with(".js")
-        || lower.ends_with(".ts")
-}
-
-fn apply_theme(ctx: &egui::Context, dark: bool) {
-    let theme = if dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    };
-    ctx.set_theme(theme);
-
-    let mut visuals = if dark {
-        let mut v = egui::Visuals::dark();
-        v.window_fill = egui::Color32::from_rgb(17, 24, 39);
-        v.panel_fill = egui::Color32::from_rgb(11, 17, 32);
-        v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(23, 33, 52);
-        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(38, 52, 77);
-        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(51, 65, 85);
-        v.widgets.active.bg_fill = egui::Color32::from_rgb(37, 99, 235);
-        v
-    } else {
-        let mut v = egui::Visuals::light();
-        v.window_fill = egui::Color32::from_rgb(255, 255, 255);
-        v.panel_fill = egui::Color32::from_rgb(241, 245, 249);
-        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(226, 232, 240);
-        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(203, 213, 225);
-        v.widgets.active.bg_fill = egui::Color32::from_rgb(37, 99, 235);
-        v
-    };
-    visuals.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
-    ctx.set_visuals_of(theme, visuals);
-
-    let mut style = (*ctx.style_of(theme)).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    ctx.set_style_of(theme, style);
-}
-
-fn format_size(size: Option<i64>) -> String {
-    let Some(bytes) = size else {
-        return "-".to_string();
-    };
-    let b = bytes as f64;
-    if b < 1024.0 {
-        format!("{bytes} B")
-    } else if b < 1024.0 * 1024.0 {
-        format!("{:.1} KB", b / 1024.0)
-    } else if b < 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} MB", b / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-
-fn count_total_bytes(paths: &[PathBuf]) -> u64 {
-    let mut total = 0u64;
-    for p in paths {
-        if p.is_file() {
-            total += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        } else if p.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(p) {
-                let sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                total += count_total_bytes(&sub);
-            }
-        }
-    }
-    total
-}
-
-struct GuiFlowDelegate {
-    tx: mpsc::Sender<BgMessage>,
-    ctx: egui::Context,
-}
-
-impl yup_oauth2::authenticator_delegate::InstalledFlowDelegate for GuiFlowDelegate {
-    fn present_user_url<'a>(
-        &'a self,
-        url: &'a str,
-        _need_code: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
-        let url_owned = url.to_string();
-        let _ = self.tx.send(BgMessage::AuthUrl(url_owned.clone()));
-        self.ctx.open_url(egui::OpenUrl::new_tab(&url_owned));
-        self.ctx.request_repaint();
-        Box::pin(async move { Ok(String::new()) })
-    }
-}
-
-fn load_settings() -> AppSettings {
-    let p = resolve_app_file("accounts/settings.json");
-    if let Ok(raw) = std::fs::read_to_string(&p) {
-        if let Ok(s) = serde_json::from_str::<AppSettings>(&raw) {
-            return s;
-        }
-    }
-    AppSettings::default()
-}
-
-fn save_settings(settings: &AppSettings) {
-    let p = resolve_app_file("accounts/settings.json");
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(p, json);
-    }
-}
-
-fn load_or_migrate_registry() -> AccountRegistry {
-    let reg_path = resolve_app_file("accounts/registry.json");
-    if let Ok(raw) = std::fs::read_to_string(&reg_path) {
-        if let Ok(reg) = serde_json::from_str::<AccountRegistry>(&raw) {
-            if !reg.accounts.is_empty() {
-                return reg;
-            }
-        }
-    }
-
-    let acc_dir = resolve_app_file("accounts");
-    let _ = std::fs::create_dir_all(&acc_dir);
-
-    let legacy = resolve_app_file("tokencache.json");
-    let first_token = resolve_app_file("accounts/acc_1.json");
-    if legacy.exists() && !first_token.exists() {
-        let _ = std::fs::rename(&legacy, &first_token);
-    }
-
-    let reg = AccountRegistry {
-        active_id: Some("acc_1".to_string()),
-        accounts: vec![AccountEntry {
-            id: "acc_1".to_string(),
-            email: "Akun Utama".to_string(),
-            token_file: "accounts/acc_1.json".to_string(),
-        }],
-    };
-    save_registry(&reg);
-    reg
-}
-
-fn save_registry(reg: &AccountRegistry) {
-    let reg_path = resolve_app_file("accounts/registry.json");
-    if let Some(parent) = reg_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(reg) {
-        let _ = std::fs::write(reg_path, json);
-    }
-}
-
-fn resolve_app_file(name: &str) -> PathBuf {
-    let direct = PathBuf::from(name);
-    if direct.exists() {
-        return direct;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let next_to_exe = dir.join(name);
-            if next_to_exe.exists() {
-                return next_to_exe;
-            }
-            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
-                let in_root = repo_root.join(name);
-                if in_root.exists() {
-                    return in_root;
-                }
-            }
-            if dir.join("client_secret.json").exists() {
-                return next_to_exe;
-            }
-        }
-    }
-    direct
-}
-
-async fn init_hub(
-    tx: mpsc::Sender<BgMessage>,
-    ctx: egui::Context,
-    token_rel_path: &str,
-) -> Result<Hub, Box<dyn std::error::Error + Send + Sync>> {
-    let secret_path = resolve_app_file("client_secret.json");
-    if !secret_path.exists() {
-        return Err(
-            "File client_secret.json tidak ditemukan. Salin client_secret.example.json menjadi client_secret.json dan isi kredensial OAuth Anda."
-                .into(),
-        );
-    }
-
-    let secret = yup_oauth2::read_application_secret(&secret_path).await?;
-    let token_path = resolve_app_file(token_rel_path);
-    if let Some(parent) = token_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    let auth_connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()?
-        .https_only()
-        .enable_http2()
-        .build();
-    let auth_client = hyper_util::client::legacy::Client::builder(
-        hyper_util::rt::TokioExecutor::new(),
-    )
-    .build(auth_connector);
-
-    let auth = yup_oauth2::InstalledFlowAuthenticator::with_client(
-        secret,
-        yup_oauth2::InstalledFlowReturnMethod::HTTPRedirect,
-        yup_oauth2::client::CustomHyperClientBuilder::from(auth_client),
-    )
-    .flow_delegate(Box::new(GuiFlowDelegate { tx, ctx }))
-    .persist_tokens_to_disk(token_path)
-    .build()
-    .await?;
-
-    let hub_connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()?
-        .https_only()
-        .enable_http2()
-        .build();
-    let hub_client = hyper_util::client::legacy::Client::builder(
-        hyper_util::rt::TokioExecutor::new(),
-    )
-    .build(hub_connector);
-
-    Ok(DriveHub::new(hub_client, auth))
-}
-
-async fn fetch_quota(hub: &Hub) -> Result<QuotaInfo, Box<dyn std::error::Error + Send + Sync>> {
-    let (_, about) = hub
-        .about()
-        .get()
-        .add_scope(Scope::Full)
-        .param("fields", "storageQuota,user(emailAddress)")
-        .doit()
-        .await?;
-
-    let email = about
-        .user
-        .and_then(|u| u.email_address)
-        .unwrap_or_else(|| "Google Drive".to_string());
-    let quota = about.storage_quota.unwrap_or_default();
-    Ok(QuotaInfo {
-        email,
-        used_bytes: quota.usage.unwrap_or(0),
-        limit_bytes: quota.limit,
-    })
-}
-
-async fn fetch_shared_drives(
-    hub: &Hub,
-) -> Result<(Vec<DriveItem>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
-    let (_, dlist) = hub.drives().list().page_size(50).add_scope(Scope::Full).doit().await?;
-    let mut items = Vec::new();
-    for d in dlist.drives.unwrap_or_default() {
-        items.push(DriveItem {
-            id: d.id.unwrap_or_default(),
-            name: d.name.unwrap_or_else(|| "Drive Bersama".to_string()),
-            mime_type: "application/vnd.google-apps.folder".to_string(),
-            is_folder: true,
-            starred: false,
-            size_bytes: None,
-            modified_str: "Drive Bersama".to_string(),
-            web_view_link: None,
-            parents: Vec::new(),
-        });
-    }
-    Ok((items, dlist.next_page_token))
-}
-
-fn rfc3339_days_ago(days: u64) -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        .saturating_sub(days * 86_400);
-    let z = (secs / 86_400) as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T00:00:00Z")
-}
-
-async fn fetch_files(
-    hub: &Hub,
-    tab: ViewTab,
-    folder_id: Option<&str>,
-    search: Option<&str>,
-    order_by: &str,
-    page_token: Option<&str>,
-) -> Result<(Vec<DriveItem>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
-    fetch_files_filtered(hub, tab, folder_id, search, None, order_by, page_token).await
-}
-
-async fn fetch_files_filtered(
-    hub: &Hub,
-    tab: ViewTab,
-    folder_id: Option<&str>,
-    search: Option<&str>,
-    modified_after: Option<&str>,
-    order_by: &str,
-    page_token: Option<&str>,
-) -> Result<(Vec<DriveItem>, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
-    let mut parts: Vec<String> = Vec::new();
-    match (tab, search, folder_id) {
-        (ViewTab::Trash, Some(s), _) => {
-            parts.push(format!("name contains '{}' and trashed = true", s.replace('\'', "\\'")));
-        }
-        (ViewTab::Trash, None, _) => parts.push("trashed = true".to_string()),
-        (ViewTab::Starred, Some(s), _) => {
-            parts.push(format!(
-                "starred = true and name contains '{}' and trashed = false",
-                s.replace('\'', "\\'")
-            ));
-        }
-        (ViewTab::Starred, None, _) => parts.push("starred = true and trashed = false".to_string()),
-        (ViewTab::Shared, Some(s), _) => {
-            parts.push(format!(
-                "sharedWithMe = true and name contains '{}' and trashed = false",
-                s.replace('\'', "\\'")
-            ));
-        }
-        (ViewTab::Shared, None, _) => {
-            parts.push("sharedWithMe = true and trashed = false".to_string())
-        }
-        (ViewTab::MyDrive | ViewTab::SharedDrives, Some(s), Some(fid)) => {
-            parts.push(format!(
-                "'{fid}' in parents and name contains '{}' and trashed = false",
-                s.replace('\'', "\\'")
-            ));
-        }
-        (ViewTab::MyDrive | ViewTab::SharedDrives, Some(s), None) => {
-            parts.push(format!(
-                "name contains '{}' and trashed = false",
-                s.replace('\'', "\\'")
-            ));
-        }
-        (ViewTab::MyDrive | ViewTab::SharedDrives, None, Some(fid)) => {
-            parts.push(format!("'{fid}' in parents and trashed = false"));
-        }
-        (ViewTab::MyDrive | ViewTab::SharedDrives, None, None) => {
-            parts.push("trashed = false".to_string());
-        }
-    }
-    if let Some(after) = modified_after {
-        parts.push(format!("modifiedTime > '{after}'"));
-    }
-    let q = parts.join(" and ");
-
-    let mut req = hub
-        .files()
-        .list()
-        .add_scope(Scope::Full)
-        .supports_all_drives(true)
-        .include_items_from_all_drives(true)
-        .q(&q)
-        .order_by(order_by)
-        .page_size(50)
-        .param(
-            "fields",
-            "nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink, parents, starred)",
-        );
-
-    if let Some(tok) = page_token {
-        req = req.page_token(tok);
-    }
-
-    let (_, file_list) = req.doit().await?;
-
-    let mut items = Vec::new();
-    for f in file_list.files.unwrap_or_default() {
-        let mime_type = f.mime_type.unwrap_or_default();
-        let is_folder = mime_type == "application/vnd.google-apps.folder";
-        let modified_str = f
-            .modified_time
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "-".to_string());
-        items.push(DriveItem {
-            id: f.id.unwrap_or_default(),
-            name: f.name.unwrap_or_else(|| "(tanpa nama)".to_string()),
-            mime_type,
-            is_folder,
-            starred: f.starred.unwrap_or(false),
-            size_bytes: f.size,
-            modified_str,
-            web_view_link: f.web_view_link,
-            parents: f.parents.unwrap_or_default(),
-        });
-    }
-    Ok((items, file_list.next_page_token))
-}
-
-async fn upload_folder_recursive(
-    hub: &Hub,
-    root_dir: &Path,
-    root_parent_id: &str,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    let mut queue: Vec<(PathBuf, String)> = vec![(root_dir.to_path_buf(), root_parent_id.to_string())];
-    let mut count = 0usize;
-
-    while let Some((dir, parent_id)) = queue.pop() {
-        let folder_name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Folder")
-            .to_string();
-        let new_folder_id = do_create_folder_returning_id(hub, &folder_name, &parent_id).await?;
-
-        for entry in std::fs::read_dir(&dir)?.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                queue.push((p, new_folder_id.clone()));
-            } else if p.is_file() {
-                do_upload_resumable(hub, &p, &new_folder_id, progress.clone(), ctx.clone()).await?;
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
-async fn do_upload_resumable(
-    hub: &Hub,
-    path: &Path,
-    parent_id: &str,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("uploaded_file")
-        .to_string();
-
-    let meta = File {
-        name: Some(file_name.clone()),
-        parents: Some(vec![parent_id.to_string()]),
-        ..Default::default()
-    };
-
-    let file = std::fs::File::open(path)?;
-    let reader = ProgressReader {
-        inner: file,
-        progress,
-        ctx,
-    };
-
-    let (_, uploaded) = hub
-        .files()
-        .create(meta)
-        .add_scope(Scope::Full)
-        .upload_resumable(reader, "application/octet-stream".parse()?)
-        .await?;
-
-    Ok(uploaded.name.unwrap_or(file_name))
-}
-
-async fn do_update_resumable(
-    hub: &Hub,
-    path: &Path,
-    file_id: &str,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("uploaded_file")
-        .to_string();
-
-    let file = std::fs::File::open(path)?;
-    let reader = ProgressReader {
-        inner: file,
-        progress,
-        ctx,
-    };
-
-    let (_, updated) = hub
-        .files()
-        .update(File::default(), file_id)
-        .add_scope(Scope::Full)
-        .upload_resumable(reader, "application/octet-stream".parse()?)
-        .await?;
-
-    Ok(updated.name.unwrap_or(file_name))
-}
-
-async fn download_folder_recursive(
-    hub: &Hub,
-    root_folder: &DriveItem,
-    dest_root: &Path,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-) -> Result<(PathBuf, usize), Box<dyn std::error::Error + Send + Sync>> {
-    let top_local = dest_root.join(&root_folder.name);
-    std::fs::create_dir_all(&top_local)?;
-
-    let mut queue: Vec<(String, PathBuf)> = vec![(root_folder.id.clone(), top_local.clone())];
-    let mut file_count = 0usize;
-
-    while let Some((drive_folder_id, local_dir)) = queue.pop() {
-        if progress.is_cancelled() {
-            return Err("Transfer dibatalkan".into());
-        }
-        std::fs::create_dir_all(&local_dir)?;
-        let mut page_tok: Option<String> = None;
-        loop {
-            let (children, next_tok) = fetch_files(
-                hub,
-                ViewTab::MyDrive,
-                Some(&drive_folder_id),
-                None,
-                "folder,name",
-                page_tok.as_deref(),
-            )
-            .await?;
-
-            for child in children {
-                if progress.is_cancelled() {
-                    return Err("Transfer dibatalkan".into());
-                }
-                if child.is_folder {
-                    let sub_local = local_dir.join(&child.name);
-                    queue.push((child.id, sub_local));
-                } else {
-                    do_download_streaming(hub, &child, &local_dir, progress.clone(), ctx.clone())
-                        .await?;
-                    file_count += 1;
-                }
-            }
-            if next_tok.is_none() {
-                break;
-            }
-            page_tok = next_tok;
-        }
-    }
-    Ok((top_local, file_count))
-}
-
-async fn download_bytes_for_preview(
-    hub: &Hub,
-    item: &DriveItem,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let (response, _) = hub
-        .files()
-        .get(&item.id)
-        .add_scope(Scope::Full)
-        .param("alt", "media")
-        .doit()
-        .await?;
-    let bytes = response.into_body().collect().await?.to_bytes();
-    Ok(bytes.to_vec())
-}
-
-fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
-    let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = path.extension().and_then(|e| e.to_str());
-
-    for idx in 1..1000 {
-        let numbered = match ext {
-            Some(e) => format!("{stem} ({idx}).{e}"),
-            None => format!("{stem} ({idx})"),
-        };
-        let p = dir.join(numbered);
-        if !p.exists() {
-            return p;
-        }
-    }
-    candidate
-}
-
-async fn do_download_streaming(
-    hub: &Hub,
-    item: &DriveItem,
-    dest_dir: &Path,
-    progress: Arc<TransferProgress>,
-    ctx: egui::Context,
-) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    let (response, export_ext) = match item.mime_type.as_str() {
-        "application/vnd.google-apps.document" => (
-            hub.files()
-                .export(&item.id, "application/pdf")
-                .add_scope(Scope::Full)
-                .doit()
-                .await?,
-            Some("pdf"),
-        ),
-        "application/vnd.google-apps.spreadsheet" => (
-            hub.files()
-                .export(
-                    &item.id,
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-                .add_scope(Scope::Full)
-                .doit()
-                .await?,
-            Some("xlsx"),
-        ),
-        "application/vnd.google-apps.presentation" => (
-            hub.files()
-                .export(
-                    &item.id,
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                )
-                .add_scope(Scope::Full)
-                .doit()
-                .await?,
-            Some("pptx"),
-        ),
-        _ => (
-            hub.files()
-                .get(&item.id)
-                .add_scope(Scope::Full)
-                .param("alt", "media")
-                .doit()
-                .await?
-                .0,
-            None,
-        ),
-    };
-
-    std::fs::create_dir_all(dest_dir)?;
-    let filename = match export_ext {
-        Some(ext) if !item.name.ends_with(&format!(".{ext}")) => format!("{}.{ext}", item.name),
-        _ => item.name.clone(),
-    };
-    let out_path = unique_download_path(dest_dir, &filename);
-
-    let mut out_file = io::BufWriter::new(std::fs::File::create(&out_path)?);
-    let mut body = response.into_body();
-    while let Some(frame_res) = body.frame().await {
-        if progress.is_cancelled() {
-            drop(out_file);
-            let _ = std::fs::remove_file(&out_path);
-            return Err("Transfer dibatalkan".into());
-        }
-        let frame = frame_res?;
-        if let Some(chunk) = frame.data_ref() {
-            out_file.write_all(chunk)?;
-            progress
-                .done
-                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            ctx.request_repaint();
-        }
-    }
-    out_file.flush()?;
-    Ok(out_path)
-}
-
-async fn do_create_folder(
-    hub: &Hub,
-    name: &str,
-    parent_id: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let folder = File {
-        name: Some(name.to_string()),
-        mime_type: Some("application/vnd.google-apps.folder".to_string()),
-        parents: Some(vec![parent_id.to_string()]),
-        ..Default::default()
-    };
-
-    let (_, created) = hub
-        .files()
-        .create(folder)
-        .add_scope(Scope::Full)
-        .upload(
-            std::io::Cursor::new(Vec::<u8>::new()),
-            "application/vnd.google-apps.folder".parse()?,
-        )
-        .await?;
-
-    Ok(created.name.unwrap_or_else(|| name.to_string()))
-}
-
-async fn do_create_folder_returning_id(
-    hub: &Hub,
-    name: &str,
-    parent_id: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let folder = File {
-        name: Some(name.to_string()),
-        mime_type: Some("application/vnd.google-apps.folder".to_string()),
-        parents: Some(vec![parent_id.to_string()]),
-        ..Default::default()
-    };
-
-    let (_, created) = hub
-        .files()
-        .create(folder)
-        .add_scope(Scope::Full)
-        .upload(
-            std::io::Cursor::new(Vec::<u8>::new()),
-            "application/vnd.google-apps.folder".parse()?,
-        )
-        .await?;
-
-    Ok(created.id.unwrap_or_default())
-}
-
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -4852,6 +4107,8 @@ mod tests {
             is_folder,
             starred: false,
             size_bytes: Some(1024),
+            md5_checksum: None,
+            thumbnail_link: None,
             modified_str: "2026-01-01 00:00".to_string(),
             web_view_link: None,
             parents: Vec::new(),
@@ -4910,5 +4167,24 @@ mod tests {
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[10..11], "T");
+    }
+
+    #[test]
+    fn test_export_mime_and_ext() {
+        let mut s = AppSettings::default();
+        assert_eq!(
+            export_mime_and_ext("application/vnd.google-apps.document", &s),
+            Some(("application/pdf", "pdf"))
+        );
+        s.export_docs_fmt = "md".to_string();
+        assert_eq!(
+            export_mime_and_ext("application/vnd.google-apps.document", &s),
+            Some(("text/markdown", "md"))
+        );
+        s.export_sheets_fmt = "csv".to_string();
+        assert_eq!(
+            export_mime_and_ext("application/vnd.google-apps.spreadsheet", &s),
+            Some(("text/csv", "csv"))
+        );
     }
 }

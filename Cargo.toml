@@ -13,12 +13,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rfd = "0.18.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
 yup-oauth2 = "12"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 strip = true
-lto = "thin"
+lto = true
 codegen-units = 1
+panic = "abort"
